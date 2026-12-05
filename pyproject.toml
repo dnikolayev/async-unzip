@@ -31,7 +31,6 @@ Homepage = "https://github.com/dnikolayev/async-unzip"
 
 [project.optional-dependencies]
 dev = [
-    "tox",
     "pytest",
     "pytest-cov",
     "black",
@@ -39,6 +38,9 @@ dev = [
     "isort",
     "pylint",
     "mypy",
+    "psutil",
+    "aiofiles",
+    "aiofile",
 ]
 isal = ["isal"]
 zlib-ng = ["zlib-ng"]

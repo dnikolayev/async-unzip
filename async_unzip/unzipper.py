@@ -6,10 +6,11 @@ import io
 import logging
 import os
 import re
+import secrets
 import tempfile
 import warnings
-from pathlib import Path, PurePath
-from typing import AsyncIterable, Dict, Iterable, List, Optional, Set
+from pathlib import Path
+from typing import AsyncIterable, Iterable, List, Optional, Set
 from zipfile import (
     ZIP_DEFLATED,
     ZIP_STORED,
@@ -79,10 +80,6 @@ def _select_buffer_size(entry_size: int, user_buffer) -> int:
 
 LOCAL_FILE_HEADER_SIZE = 30
 LOCAL_FILE_HEADER_SIGNATURE = b"PK\x03\x04"
-_WINDOW_BITS_CACHE: Dict[str, int] = {}
-# Cap the process-global window-bits cache so long-running services that
-# extract many distinct archives do not grow it without bound.
-_WINDOW_BITS_CACHE_MAX = 1024
 # Bit 0 of the general purpose flag marks an entry as encrypted.
 _ENCRYPTED_FLAG = 0x1
 # Compression methods this extractor can decode (stored copy + deflate).
@@ -139,16 +136,17 @@ def _enforce_limits(
             )
 
 
-def _safe_destination(root, file_name: str) -> Path:
+def _safe_destination(root: Path, file_name: str, is_dir: bool = False) -> Path:
     """Resolve *file_name* under *root*, rejecting path traversal.
 
     Guards against "Zip Slip": entries whose names contain ``..`` segments
     or absolute paths that would otherwise let a malicious archive write
-    outside the extraction directory.
+    outside the extraction directory. *root* must already be resolved (the
+    callers do it once per archive, not once per entry).
     """
-    root_resolved = Path(root).resolve()
-    candidate = (root_resolved / file_name).resolve()
-    if candidate != root_resolved and root_resolved not in candidate.parents:
+    candidate = (root / file_name).resolve()
+    # Only a directory entry may name the extraction directory itself.
+    if root not in candidate.parents and not (is_dir and candidate == root):
         raise BadZipFile(
             f"Unsafe entry name escapes extraction directory: {file_name!r}"
         )
@@ -295,11 +293,16 @@ def _compile_patterns(regex_files: Optional[Iterable[str]]):
     """Compile optional regex filters."""
     if not regex_files:
         return None
-    if isinstance(regex_files, (list, tuple)):
-        regex_list = list(regex_files)
-    else:
-        regex_list = [regex_files]
-    return [re.compile(pattern) for pattern in regex_list]
+    if isinstance(regex_files, (str, re.Pattern)):
+        regex_files = [regex_files]
+    return [re.compile(pattern) for pattern in regex_files]
+
+
+def _whitelist(files):
+    """Return the wanted names as a set; a lone string is one name."""
+    if not files:
+        return None
+    return {files} if isinstance(files, str) else set(files)
 
 
 def _should_extract(file_name, whitelist, regex_patterns) -> bool:
@@ -348,11 +351,13 @@ async def _read_local_header(src, file_name, debug=None):
 
 
 async def _write_stored_entry(
-    src, out, remaining, read_block, file_name, expected_crc=None
+    src, out, remaining, read_block, file_name, expected_crc=None, stop=None
 ):
     """Stream an uncompressed entry out to disk, verifying its CRC-32."""
     running_crc = 0
     while remaining > 0:
+        if stop and stop.is_set():
+            raise asyncio.CancelledError
         chunk_size = read_block if remaining > read_block else remaining
         buf = await src.read(chunk_size)
         if not buf:
@@ -368,7 +373,9 @@ async def _probe_window_bits(buf, error_types, factory, debug=None):
     """Auto-detect window bits for compressed payloads."""
     for window_bits in (-MAX_WBITS, MAX_WBITS | 16, MAX_WBITS):
         try:
-            factory(window_bits).decompress(buf)
+            # Bound the output: a wrong guess fails on the stream header, and
+            # an unbounded probe would inflate the whole first block at once.
+            factory(window_bits).decompress(buf, DEFAULT_READ_BUFFER_SIZE)
             if debug:
                 logger.debug("Try WindowBits: %s", window_bits)
             return window_bits
@@ -379,36 +386,6 @@ async def _probe_window_bits(buf, error_types, factory, debug=None):
     raise ZLIB_error("Unable to detect compression window size")
 
 
-async def _detect_window_bits(
-    buf,
-    error_types,
-    factory,
-    cache_key=None,
-    debug=None,
-):
-    """Return cached window bits or probe and cache the result."""
-    if cache_key:
-        cached = _WINDOW_BITS_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-
-    window_bits = await _probe_window_bits(
-        buf,
-        error_types,
-        factory,
-        debug=debug,
-    )
-    if cache_key:
-        if (
-            len(_WINDOW_BITS_CACHE) >= _WINDOW_BITS_CACHE_MAX
-            and cache_key not in _WINDOW_BITS_CACHE
-        ):
-            # Evict the oldest entry (dicts preserve insertion order).
-            _WINDOW_BITS_CACHE.pop(next(iter(_WINDOW_BITS_CACHE)))
-        _WINDOW_BITS_CACHE[cache_key] = window_bits
-    return window_bits
-
-
 # pylint: disable=too-many-arguments
 # pylint: disable=too-many-positional-arguments
 async def _write_compressed_entry(
@@ -417,12 +394,12 @@ async def _write_compressed_entry(
     remaining,
     read_block,
     file_name,
-    cache_key,
     error_types,
     factory,
     expected_size=None,
     expected_crc=None,
     debug=None,
+    stop=None,
 ):
     """Decompress a deflated entry while streaming to disk.
 
@@ -448,19 +425,12 @@ async def _write_compressed_entry(
             raise BadZipFile(f"Bad CRC-32 for file {file_name!r}")
         return
 
-    first_chunk_size = read_block if remaining > read_block else remaining
-    buf = await src.read(first_chunk_size)
+    buf = await src.read(min(read_block, remaining))
     if not buf:
         raise BadZipFile(f"Incomplete compressed entry for {file_name}")
     remaining -= len(buf)
 
-    window_bits = await _detect_window_bits(
-        buf,
-        error_types,
-        factory,
-        cache_key=cache_key,
-        debug=debug,
-    )
+    window_bits = await _probe_window_bits(buf, error_types, factory, debug=debug)
     decomp = factory(window_bits)
     if debug:
         logger.debug("Incoming Length: %s", len(buf))
@@ -474,6 +444,8 @@ async def _write_compressed_entry(
         # from a lying compress_size and must not be fed back in (that spins
         # forever on unconsumed_tail).
         while data and not decomp.eof:
+            if stop and stop.is_set():
+                raise asyncio.CancelledError
             chunk = decomp.decompress(data, read_block)
             if chunk:
                 produced += len(chunk)
@@ -489,8 +461,7 @@ async def _write_compressed_entry(
         await _drain(buf)
         if decomp.eof or remaining <= 0:
             break
-        chunk_size = read_block if remaining > read_block else remaining
-        buf = await src.read(chunk_size)
+        buf = await src.read(min(read_block, remaining))
         remaining -= len(buf)
         if not buf and remaining > 0:
             raise BadZipFile(f"Incomplete compressed entry for {file_name}")
@@ -521,16 +492,17 @@ async def _write_compressed_entry(
 async def _extract_entry(  # pylint: disable=too-many-arguments
     zip_path,
     in_file,
-    extra_path,
+    root,
     user_buffer,
     created_dirs,
-    cache_key,
     error_types,
     factory,
     debug,
+    stop=None,
 ):
+    """Extract one entry; *stop* is an Event that aborts it at the next block."""
     file_name = in_file.filename
-    unpack_filename_path = _safe_destination(extra_path, file_name)
+    unpack_filename_path = _safe_destination(root, file_name, in_file.is_dir())
     if debug:
         logger.debug("%s", in_file)
         logger.debug("%s", unpack_filename_path)
@@ -559,11 +531,8 @@ async def _extract_entry(  # pylint: disable=too-many-arguments
     # Extract atomically: stream into a temporary file in the same directory
     # and move it into place only after every integrity check passes, so a
     # failed CRC/size check never leaves a corrupt file at the destination.
-    handle, tmp_name = tempfile.mkstemp(
-        prefix=f"{unpack_filename_path.name}.", suffix=".part", dir=str(parent)
-    )
-    os.close(handle)
-    tmp_path = Path(tmp_name)
+    # Not mkstemp: that forces mode 0600 and lengthens the entry's own name.
+    tmp_path = parent / f"{secrets.token_hex(8)}.part"
     try:
         async with async_open(zip_path, mode="rb") as src:
             if async_reader == "aiofile":
@@ -586,6 +555,7 @@ async def _extract_entry(  # pylint: disable=too-many-arguments
                         read_block,
                         file_name,
                         expected_crc=in_file.CRC,
+                        stop=stop,
                     )
                 else:
                     await _write_compressed_entry(
@@ -594,16 +564,20 @@ async def _extract_entry(  # pylint: disable=too-many-arguments
                         remaining,
                         read_block,
                         file_name,
-                        cache_key=cache_key,
                         error_types=error_types,
                         factory=factory,
                         expected_size=in_file.file_size,
                         expected_crc=in_file.CRC,
                         debug=debug,
+                        stop=stop,
                     )
         os.replace(tmp_path, unpack_filename_path)
-    except BaseException:
+    except BaseException as exc:
         tmp_path.unlink(missing_ok=True)
+        if isinstance(exc, error_types) and not isinstance(exc, ZLIB_error):
+            # zlib-ng and isal have their own error class; report corrupt data
+            # as zlib.error whatever the backend, as the stdlib does.
+            raise ZLIB_error(str(exc)) from exc
         raise
     return unpack_filename_path
 
@@ -642,8 +616,7 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
         a future release.
     """
     debug = _resolve_debug(debug, __debug)
-    user_buffer = buffer_size
-    file_whitelist = set(files) if files else None
+    file_whitelist = _whitelist(files)
     regex_patterns = _compile_patterns(regex_files)
 
     if async_open is None:
@@ -651,10 +624,12 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
             "No async file backend available. Install aiofile or aiofiles."
         )
 
-    backend_name, decompress_factory, error_types = _resolve_backend(backend)
+    _, decompress_factory, error_types = _resolve_backend(backend)
 
     files_info = await asyncio.to_thread(_read_infolist, zip_file)
-    extra_path = "" if path is None else PurePath(path)
+    # absolute() first: on Windows, Python 3.9 resolve() leaves a relative path
+    # relative until it exists, so the root would change once it is created.
+    root = Path(path or "").absolute().resolve()
 
     selected_entries = [
         info
@@ -672,53 +647,43 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
         max_total_uncompressed_size=max_total_uncompressed_size,
     )
 
-    worker_count = max(1, int(max_workers) if max_workers else 1)
+    # A ZIP may repeat a name; the last entry wins, as in the stdlib.
+    unique = list({info.filename: info for info in selected_entries}.values())
+    entries = iter(enumerate(unique))
+    results = [root] * len(unique)  # one slot per entry, in archive order
     created_dirs: Set[str] = set()
-    cache_key_base = f"{backend_name}:{zip_file}"
-    try:
-        asyncio.get_running_loop()
-        semaphore = asyncio.Semaphore(worker_count)
-    except RuntimeError:
-        semaphore = None
+    stop = asyncio.Event()
 
-    if semaphore is None or worker_count == 1 or len(selected_entries) == 1:
-        written = []
-        for entry in selected_entries:
-            entry_cache = f"{cache_key_base}:{entry.filename}"
-            written.append(
-                await _extract_entry(
-                    zip_file,
-                    entry,
-                    extra_path,
-                    user_buffer,
-                    created_dirs,
-                    entry_cache,
-                    error_types,
-                    decompress_factory,
-                    debug,
-                )
-            )
-        return [item for item in written if item is not None]
-
-    async def _bounded_extract(entry):
-        async with semaphore:
-            entry_cache = f"{cache_key_base}:{entry.filename}"
-            return await _extract_entry(
+    async def _worker():
+        # Workers share one iterator, so only max_workers tasks ever exist.
+        for idx, entry in entries:
+            results[idx] = await _extract_entry(
                 zip_file,
                 entry,
-                extra_path,
-                user_buffer,
+                root,
+                buffer_size,
                 created_dirs,
-                entry_cache,
                 error_types,
                 decompress_factory,
                 debug,
+                stop,
             )
 
-    results = await asyncio.gather(
-        *(_bounded_extract(entry) for entry in selected_entries)
-    )
-    return [item for item in results if item is not None]
+    worker_count = min(max(1, int(max_workers) if max_workers else 1), len(unique))
+    tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # gather() leaves the other workers running. Empty the shared queue and
+        # set the flag so each one stops at its next block, then wait for them:
+        # nothing is still being written once this call has raised. They are
+        # not cancelled mid-write, which makes the aiofile backend log errors.
+        stop.set()
+        for _ in entries:
+            pass
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return results
 
 
 # pylint: disable=too-many-locals
@@ -801,9 +766,9 @@ async def unzip_stream(
         return buf
 
     async def _extract_from_buffer(buf: io.BytesIO) -> List[Path]:
-        file_whitelist = set(files) if files else None
+        file_whitelist = _whitelist(files)
         regex_patterns = _compile_patterns(regex_files)
-        extra_path = "" if path is None else PurePath(path)
+        root = Path(path or "").absolute().resolve()
         written: List[Path] = []
 
         with ZipFile(buf) as archive:
@@ -830,7 +795,9 @@ async def unzip_stream(
             created_dirs: set = set()
             for entry in selected_entries:
                 file_name = entry.filename
-                unpack_filename_path = _safe_destination(extra_path, file_name)
+                unpack_filename_path = _safe_destination(
+                    root, file_name, entry.is_dir()
+                )
 
                 if entry.is_dir():
                     unpack_filename_path.mkdir(parents=True, exist_ok=True)
@@ -851,13 +818,9 @@ async def unzip_stream(
                 # The stdlib reader verifies the CRC as it goes; extract into a
                 # temp file and move it into place only on success so a corrupt
                 # entry never leaves a partial file at the destination.
-                handle, tmp_name = tempfile.mkstemp(
-                    prefix=f"{unpack_filename_path.name}.",
-                    suffix=".part",
-                    dir=str(unpack_filename_path.parent),
+                tmp_path = unpack_filename_path.parent / (
+                    f"{secrets.token_hex(8)}.part"
                 )
-                os.close(handle)
-                tmp_path = Path(tmp_name)
                 try:
                     with archive.open(entry) as src:
                         async with async_open(str(tmp_path), "wb+") as out:

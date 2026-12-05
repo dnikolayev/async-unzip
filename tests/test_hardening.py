@@ -9,6 +9,7 @@ decompression with a declared-size guard, and the extracted-path return value.
 
 import asyncio
 import threading
+import tracemalloc
 import zipfile
 import zlib
 from pathlib import Path
@@ -141,12 +142,42 @@ def test_safe_destination_allows_nested_relative(tmp_path):
         "../../escape.txt",
         "a/../../escape.txt",
         "/abs/escape.txt",
+        "a/..",  # a file may not replace the extraction directory itself
+        ".",
     ],
 )
 def test_safe_destination_rejects_escapes(tmp_path, evil_name):
     root = tmp_path / "out"
     with pytest.raises(BadZipFile):
         unzipper._safe_destination(root, evil_name)
+
+
+def test_safe_destination_lets_a_directory_entry_name_the_root(tmp_path):
+    root = tmp_path / "out"
+    assert unzipper._safe_destination(root, "a/../", True) == root
+
+
+@pytest.mark.parametrize("backend", unzipper.AVAILABLE_BACKENDS)
+def test_corrupt_deflate_data_raises_zlib_error(tmp_path, monkeypatch, backend):
+    # zlib-ng and isal have their own error classes; callers should not need
+    # to know which backend is active to catch a corrupt entry.
+    _configure_async_reader(monkeypatch)
+    archive_path = tmp_path / "corrupt.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        # Level 0 writes plain "stored" deflate blocks, easy to walk below.
+        archive.writestr("a.bin", bytes(300_000), zipfile.ZIP_DEFLATED, 0)
+    info = _infolist(archive_path)[0]
+    raw = bytearray(archive_path.read_bytes())
+    block = info.header_offset + 30 + len(info.filename)
+    for _ in range(2):  # walk to the third block, past the stream probe
+        block += 5 + int.from_bytes(raw[block + 1 : block + 3], "little")
+    raw[block + 3] ^= 0xFF  # its length no longer matches the check field
+    archive_path.write_bytes(raw)
+
+    target = tmp_path / "out"
+    with pytest.raises(zlib.error):
+        asyncio.run(unzipper.unzip(str(archive_path), path=target, backend=backend))
+    assert list(target.iterdir()) == []
 
 
 def test_unzip_rejects_parent_traversal(tmp_path, monkeypatch):
@@ -269,7 +300,6 @@ def test_write_compressed_entry_enforces_declared_size():
                 remaining=len(compressed),
                 read_block=64,
                 file_name="bomb",
-                cache_key=None,
                 error_types=(zlib.error,),
                 factory=zlib.decompressobj,
                 expected_size=100,  # actual inflates to 5000
@@ -291,13 +321,50 @@ def test_write_compressed_entry_roundtrip_within_declared_size():
             remaining=len(compressed),
             read_block=64,
             file_name="ok",
-            cache_key=None,
             error_types=(zlib.error,),
             factory=zlib.decompressobj,
             expected_size=len(payload),
         )
     )
     assert bytes(out.data) == payload
+
+
+def test_probe_window_bits_bounds_its_output():
+    # 16 MB of zeros deflates to a few KB; the probe must not inflate it all.
+    compressor = zlib.compressobj(6, zlib.DEFLATED, -zlib.MAX_WBITS)
+    data = compressor.compress(b"\0" * (16 << 20)) + compressor.flush()
+
+    tracemalloc.start()
+    try:
+        bits = asyncio.run(
+            unzipper._probe_window_bits(data, (zlib.error,), zlib.decompressobj)
+        )
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert bits == -zlib.MAX_WBITS
+    assert peak < 4 << 20
+
+
+def test_unzip_runs_at_most_max_workers_tasks(tmp_path, monkeypatch):
+    _configure_async_reader(monkeypatch)
+    archive_path = tmp_path / "many.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        for idx in range(50):
+            archive.writestr(f"f{idx}.txt", b"x")
+    seen = []
+
+    async def fake_extract(*_args):
+        seen.append(len(asyncio.all_tasks()))
+        await asyncio.sleep(0)
+        return tmp_path
+
+    monkeypatch.setattr(unzipper, "_extract_entry", fake_extract)
+    asyncio.run(unzipper.unzip(str(archive_path), path=tmp_path / "out", max_workers=3))
+
+    assert len(seen) == 50
+    assert max(seen) <= 3 + 1  # the workers plus the caller
 
 
 # --------------------------------------------------------------------------
@@ -334,33 +401,6 @@ def test_unzip_returns_empty_list_when_nothing_matches(tmp_path, monkeypatch):
         )
     )
     assert result == []
-
-
-# --------------------------------------------------------------------------
-# Window-bits cache bound
-# --------------------------------------------------------------------------
-
-
-def test_window_bits_cache_is_bounded(monkeypatch):
-    monkeypatch.setattr(unzipper, "_WINDOW_BITS_CACHE_MAX", 8)
-    unzipper._WINDOW_BITS_CACHE.clear()
-
-    async def fake_probe(buf, error_types, factory, debug=None):
-        return -zlib.MAX_WBITS
-
-    monkeypatch.setattr(unzipper, "_probe_window_bits", fake_probe)
-
-    async def drive():
-        for idx in range(50):
-            await unzipper._detect_window_bits(
-                b"x",
-                (zlib.error,),
-                zlib.decompressobj,
-                cache_key=f"key-{idx}",
-            )
-
-    asyncio.run(drive())
-    assert len(unzipper._WINDOW_BITS_CACHE) <= 8
 
 
 # --------------------------------------------------------------------------
@@ -404,7 +444,6 @@ def test_write_compressed_entry_accepts_sync_flush_stream():
     data = compressor.compress(payload) + compressor.flush(zlib.Z_SYNC_FLUSH)
     stream = _AsyncChunkStream([data])
     out = _AsyncRecorder()
-    unzipper._WINDOW_BITS_CACHE.clear()
     asyncio.run(
         unzipper._write_compressed_entry(
             stream,
@@ -412,7 +451,6 @@ def test_write_compressed_entry_accepts_sync_flush_stream():
             remaining=len(data),
             read_block=64,  # force per-block capping so eof never trips early
             file_name="sf",
-            cache_key=None,
             error_types=(zlib.error,),
             factory=zlib.decompressobj,
             expected_size=len(payload),

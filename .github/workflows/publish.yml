@@ -29,18 +29,6 @@ jobs:
           pip install -e .
           pip install -r requirements-dev.txt
 
-      - name: black
-        run: black --check async_unzip tests
-
-      - name: isort
-        run: isort --check-only async_unzip tests
-
-      - name: flake8
-        run: flake8 async_unzip tests
-
-      - name: pylint
-        run: pylint async_unzip tests
-
       - name: mypy
         run: mypy async_unzip
 

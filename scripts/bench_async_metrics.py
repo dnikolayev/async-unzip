@@ -133,7 +133,7 @@ def main():
             stats = _benchmark(path, workers, args.backend, args.samples)
             stats.update(
                 {
-                    "backend": unzipper.DECOMPRESS_BACKEND,
+                    "backend": args.backend or unzipper.DEFAULT_BACKEND,
                     "max_workers": workers,
                     "dataset": label,
                     "dataset_size_mb": size_mb,

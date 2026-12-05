@@ -5,6 +5,8 @@ flake8
 pylint
 isort
 mypy
+# Used only by scripts/bench_async_metrics.py.
+psutil
 # Async I/O backends exercised by the test suite (at least one required).
 aiofiles
 aiofile

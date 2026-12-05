@@ -39,7 +39,7 @@ By default the extractor schedules up to 4 concurrent workers using the stdlib `
 asyncio.run(unzip('archive.zip', path='output', max_workers=8))
 ```
 
-When `uvloop` is installed, the event loop policy switches automatically to leverage its faster reactor.
+When `uvloop` is installed, its event loop policy is switched on automatically, unless your application already set a policy or the `ASYNC_UNZIP_NO_UVLOOP` environment variable is set.
 
 When `python-isal` or `zlib-ng` is installed you can opt into them via `backend="python-isal"` or `backend="zlib-ng"`; otherwise the stdlib `zlib` backend remains the default.
 
@@ -77,7 +77,7 @@ asyncio.run(
 
 - `zip_file`: path-like reference to the ZIP archive.
 - `path`: optional extraction root (defaults to current working directory).
-- `files`: iterable of exact filenames to whitelist.
+- `files`: one exact filename, or an iterable of them, to whitelist.
 - `regex_files`: string or iterable of regex patterns used to include entries.
 - `buffer_size`: override block size for reading each entry; defaults to auto.
 - `max_workers`: maximum concurrent extraction coroutines (minimum 1).
@@ -85,7 +85,7 @@ asyncio.run(
 - `max_entries` (keyword-only): maximum number of selected members; `None` = unlimited.
 - `max_entry_size` (keyword-only): maximum uncompressed size of any single entry.
 - `max_total_uncompressed_size` (keyword-only): maximum total uncompressed size.
-- `__debug`: when truthy, prints internal seek/decompression events.
+- `debug`: when truthy, logs internal seek/decompression events at DEBUG level on the `async_unzip.unzipper` logger (`__debug` is a deprecated alias).
 
 Returns a list of `pathlib.Path` objects for the entries written to disk.
 Entries whose names escape `path` raise `BadZipFile`, encrypted entries raise
@@ -167,7 +167,7 @@ async def download_and_extract_httpx_mem(url, target_dir):
 - `in_memory`: **deprecated** — buffers the whole archive in RAM, decompresses synchronously, and ignores `backend`/`max_workers`. Use the default spooled path (with `spool_dir`) instead.
 - `max_entries` / `max_entry_size` / `max_total_uncompressed_size` (keyword-only): same as `unzip`.
 - `max_archive_size` (keyword-only): cap on raw bytes read from the stream; raises `LimitExceeded` before an oversized download is fully consumed.
-- `__debug`: enables verbose progress logging just like `unzip`.
+- `debug`: enables the same DEBUG logging as `unzip` (`__debug` is a deprecated alias).
 
 Returns the list of paths written to disk. Note that `in_memory=True`
 decompresses each entry synchronously via the stdlib `zipfile` reader, so the
@@ -249,6 +249,18 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 
 ## Changelog
 
+### 0.8.2
+- Stop every worker when one entry fails: entries in progress are abandoned at their next block, so nothing is still being written after `unzip` has raised.
+- Bound the stream-format probe: one very compressible entry no longer inflates its whole first block in memory (537 MB down to under 2 MB for a 300 MB file of zeros).
+- Extracted files follow the process umask again, as in `zipfile` (typically `0644`; they were created `0600` since 0.6.1). Entries with names close to the 255-byte limit extract again.
+- When an archive repeats a name, the last entry wins for any `max_workers`, as in `zipfile`, and its path is returned once.
+- Reject a file entry whose name resolves to the extraction directory itself (for example `a/..`).
+- Corrupt deflate data raises `zlib.error` with every backend; `zlib-ng` and `python-isal` used to leak their own error class.
+- `files` accepts a single string; `regex_files` accepts a single pattern (string or compiled) or any iterable.
+- Run `max_workers` worker tasks over a shared queue instead of one task per entry (less memory for archives with very many files).
+- Temporary files are now named `<random>.part` instead of `<entry name>.<random>.part`.
+- Removed the internal window-bits cache, `tox.ini` and `run_tests.sh`.
+
 ### 0.8.1
 - Correct the PyPI project link to the canonical repository.
 - Keep release artifacts limited to package sources and metadata.
@@ -317,6 +329,6 @@ The lint/check workflow includes [isort](https://pypi.org/project/isort/) for
 import ordering, alongside black, flake8, pylint, mypy, and pytest.
 
 ```bash
-pip install tox
-tox
+pip install -e . -r requirements-dev.txt
+pytest -q --cov=async_unzip --cov-fail-under=93
 ```

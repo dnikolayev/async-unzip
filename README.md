@@ -276,6 +276,7 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 ### 0.9.0
 - Add `engine="threads"` to `unzip` and `unzip_stream`: each entry is read, decompressed and written on a worker thread instead of block by block on the event loop. About 3x faster on the archives measured (see [Engines](#engines)), and it needs neither `aiofiles` nor `aiofile`. The default engine is unchanged.
 - The parsing and integrity checks for an entry now live in one place that does no file I/O, shared by both engines.
+- Windows: a safe entry name is no longer refused as "escapes extraction directory" when another worker creates the output directory at the same moment.
 
 ### 0.8.2
 - Stop every worker when one entry fails: entries in progress are abandoned at their next block, so nothing is still being written after `unzip` has raised.

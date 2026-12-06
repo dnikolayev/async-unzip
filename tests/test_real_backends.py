@@ -26,9 +26,9 @@ FIXTURE = Path(__file__).parent / "test_files" / "fixture_delta.zip"
 
 @pytest.fixture(params=["aiofiles", "aiofile"])
 def real_backend(request, monkeypatch, engine):
-    if engine == "threads":
+    if engine != "async":
         if request.param != "aiofiles":
-            pytest.skip("the threads engine uses no async file backend")
+            pytest.skip("only the async engine uses an async file backend")
         return
     opener = {
         "aiofiles": unzipper._AIOFILES_OPEN,

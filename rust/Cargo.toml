@@ -1,0 +1,27 @@
+[package]
+name = "async_unzip_rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Native extraction step for the async-unzip Python package"
+license = "MIT"
+repository = "https://github.com/dnikolayev/async-unzip"
+publish = false
+
+[lib]
+name = "async_unzip_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3: one wheel per platform serves every CPython from 3.9 on.
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# rustc 1.93 strips debug info by default, and the macOS 27 loader rejects
+# the result ("mis-aligned LINKEDIT string pool").
+strip = "none"

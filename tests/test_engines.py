@@ -6,12 +6,24 @@ import asyncio
 import contextlib
 import os
 import threading
+import types
 import zipfile
 import zlib
 
 import pytest
 
 from async_unzip import unzipper
+
+OFF_LOOP = [
+    "threads",
+    pytest.param(
+        "rust",
+        marks=pytest.mark.skipif(
+            "rust" not in unzipper.AVAILABLE_ENGINES,
+            reason="async-unzip-rs is not installed",
+        ),
+    ),
+]
 
 
 def _archive(path, entries):
@@ -27,12 +39,86 @@ def test_unknown_engine_is_rejected(tmp_path):
         asyncio.run(unzipper.unzip(archive, tmp_path / "out", engine="bogus"))
 
 
-def test_threads_engine_needs_no_async_file_backend(tmp_path, monkeypatch):
+def test_rust_engine_without_the_extension_says_what_to_install(tmp_path, monkeypatch):
+    monkeypatch.setattr(unzipper, "_rs", None)
+    archive = _archive(tmp_path / "a.zip", [("a.txt", b"x")])
+    with pytest.raises(RuntimeError, match="async-unzip-rs"):
+        asyncio.run(unzipper.unzip(archive, tmp_path / "out", engine="rust"))
+
+
+@pytest.mark.skipif(
+    "rust" not in unzipper.AVAILABLE_ENGINES, reason="async-unzip-rs is not installed"
+)
+def test_rust_engine_hands_every_file_entry_to_the_extension(tmp_path, monkeypatch):
+    real, names = unzipper._rs, []
+
+    def extract_entry(zip_path, name, *rest):
+        names.append(name)
+        return real.extract_entry(zip_path, name, *rest)
+
+    spy = types.SimpleNamespace(StopFlag=real.StopFlag, extract_entry=extract_entry)
+    monkeypatch.setattr(unzipper, "_rs", spy)
+    archive = tmp_path / "a.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("stored.txt", b"s" * 3000)
+        handle.writestr("d/deflated.txt", b"d" * 3000, zipfile.ZIP_DEFLATED)
+        handle.writestr("empty/", b"")
+    out = tmp_path / "out"
+
+    asyncio.run(unzipper.unzip(archive, out, engine="rust", max_workers=1))
+
+    assert names == ["stored.txt", "d/deflated.txt"]
+    assert (out / "stored.txt").read_bytes() == b"s" * 3000
+    assert (out / "d/deflated.txt").read_bytes() == b"d" * 3000
+    assert (out / "empty").is_dir()
+
+
+@pytest.mark.parametrize("wbits", [-15, 15, 31], ids=["raw", "zlib", "gzip"])
+def test_wrapped_deflate_streams_extract_on_every_engine(
+    engine, tmp_path, monkeypatch, wbits
+):
+    payload = b"a stream in a wrapper " * 20000  # several blocks of output
+    compressor = zlib.compressobj(6, zlib.DEFLATED, wbits)
+    data = compressor.compress(payload) + compressor.flush()
+    archive = tmp_path / "a.zip"
+    with zipfile.ZipFile(archive, "w") as handle:  # stored: the bytes as they are
+        handle.writestr("w.bin", data)
+        infos = handle.infolist()
+    infos[0].compress_type = zipfile.ZIP_DEFLATED
+    infos[0].file_size = len(payload)
+    infos[0].CRC = zlib.crc32(payload)
+    monkeypatch.setattr(unzipper, "_read_infolist", lambda _zf: infos)
+    out = tmp_path / "out"
+
+    asyncio.run(unzipper.unzip(archive, out))
+
+    assert engine in unzipper.AVAILABLE_ENGINES
+    assert (out / "w.bin").read_bytes() == payload
+
+
+def test_a_huge_buffer_size_costs_no_more_than_the_entry(engine, tmp_path):
+    archive = tmp_path / "a.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("stored.txt", b"s" * 3000)
+        handle.writestr("deflated.txt", b"d" * 3000, zipfile.ZIP_DEFLATED)
+    out = tmp_path / "out"
+
+    asyncio.run(unzipper.unzip(archive, out, buffer_size=2**62))
+
+    assert engine in unzipper.AVAILABLE_ENGINES
+    assert (out / "stored.txt").read_bytes() == b"s" * 3000
+    assert (out / "deflated.txt").read_bytes() == b"d" * 3000
+
+
+@pytest.mark.parametrize("engine_name", OFF_LOOP)
+def test_off_loop_engines_need_no_async_file_backend(
+    tmp_path, monkeypatch, engine_name
+):
     monkeypatch.setattr(unzipper, "async_open", None)
     archive = _archive(tmp_path / "a.zip", [("d/a.txt", b"x" * 5000), ("e/", b"")])
     out = tmp_path / "out"
 
-    written = asyncio.run(unzipper.unzip(archive, out, engine="threads"))
+    written = asyncio.run(unzipper.unzip(archive, out, engine=engine_name))
 
     assert written == [(out / "d/a.txt").resolve(), (out / "e").resolve()]
     assert (out / "d/a.txt").read_bytes() == b"x" * 5000
@@ -67,7 +153,8 @@ def test_engine_decides_which_thread_inflates(
     assert seen == {on_loop_thread}
 
 
-def test_cancelling_the_threads_engine_stops_its_threads(tmp_path):
+@pytest.mark.parametrize("engine_name", OFF_LOOP)
+def test_cancelling_an_off_loop_engine_stops_its_threads(tmp_path, engine_name):
     # buffer_size=1 makes every entry slow, so the cancel lands mid-archive.
     entries = [(f"{i}.bin", os.urandom(64 * 1024)) for i in range(40)]
     archive = _archive(tmp_path / "slow.zip", entries)
@@ -75,7 +162,9 @@ def test_cancelling_the_threads_engine_stops_its_threads(tmp_path):
 
     async def scenario():
         task = asyncio.ensure_future(
-            unzipper.unzip(archive, out, buffer_size=1, max_workers=2, engine="threads")
+            unzipper.unzip(
+                archive, out, buffer_size=1, max_workers=2, engine=engine_name
+            )
         )
         await asyncio.sleep(0.05)
         task.cancel()

@@ -45,27 +45,32 @@ When `python-isal` or `zlib-ng` is installed you can opt into them via `backend=
 
 ### Engines
 
-`engine` selects where the work for each entry runs. The call is awaited the same way with either one.
+`engine` selects where the work for each entry runs. The call is awaited the same way with any of them.
 
 | `engine` | What it does | Needs |
 | --- | --- | --- |
 | `"async"` (default) | Reads and writes through `aiofiles`/`aiofile`; decompression runs on the event loop, one block at a time. | `aiofiles` or `aiofile` |
 | `"threads"` | Reads, decompresses and writes each entry on one of `max_workers` worker threads, so several entries decompress at once and the event loop only waits. | nothing |
+| `"rust"` | The same threads, with each entry read, decompressed, checked and written by a Rust extension that holds no GIL while it works. `backend` is not used. | `pip install "async-unzip[rust]"` |
 
 ```python
 asyncio.run(unzip('archive.zip', path='output', engine='threads'))
 ```
 
-Both engines run the same checks and give the same result. When an entry fails or the call is cancelled, each thread stops at its next block and `unzip` returns only after all of them have.
+All engines run the same checks and give the same result. When an entry fails or the call is cancelled, each thread stops at its next block and `unzip` returns only after all of them have.
 
-Best of 3 runs with 4 workers on synthetic archives (Apple M1 Max, Python 3.14, stdlib `zlib`):
+Best of 5 runs with 4 workers on synthetic archives (Apple M1 Max, Python 3.14, stdlib `zlib` for `async` and `threads`):
 
-| Archive | `async` | `threads` |
-| --- | --- | --- |
-| 8 files x 128 MB, deflate | 2.49 s | 0.78 s |
-| 2,000 files x 256 KB, deflate | 4.15 s | 1.26 s |
-| 20,000 files x 2 KB, deflate | 15.65 s | 5.86 s |
-| 4 files x 256 MB, stored | 0.81 s | 0.24 s |
+| Archive | `async` | `threads` | `rust` |
+| --- | --- | --- | --- |
+| 8 files x 128 MB, deflate | 2.46 s | 0.87 s | 0.81 s |
+| 2,000 files x 256 KB, deflate | 3.44 s | 1.17 s | 0.86 s |
+| 20,000 files x 2 KB, deflate | 12.40 s | 5.68 s | 3.72 s |
+| 4 files x 256 MB, stored | 1.44 s | 0.36 s | 0.25 s |
+
+Most of the gain comes from the threads. `rust` adds to it on archives of many small or medium files and makes no difference on a few large ones, where stdlib `zlib` already runs without the GIL.
+
+`async-unzip-rs` has one wheel per platform for CPython 3.9 and later: Linux (x86_64 and aarch64, glibc and musl), macOS (x86_64 and arm64) and Windows (x64). Elsewhere pip builds it from source, which needs a Rust toolchain.
 
 ## Usage Examples
 
@@ -103,9 +108,9 @@ asyncio.run(
 - `files`: one exact filename, or an iterable of them, to whitelist.
 - `regex_files`: string or iterable of regex patterns used to include entries. When `files` is given as well, an entry must satisfy both.
 - `buffer_size`: override block size for reading each entry; defaults to auto.
-- `max_workers`: maximum concurrent extraction workers: coroutines, or threads with `engine="threads"` (minimum 1).
-- `backend`: decompressor choice (`zlib`, `python-isal`, `zlib-ng`).
-- `engine` (keyword-only): `"async"` (default) or `"threads"`, see [Engines](#engines).
+- `max_workers`: maximum concurrent extraction workers: coroutines with `engine="async"`, threads otherwise (minimum 1).
+- `backend`: decompressor choice (`zlib`, `python-isal`, `zlib-ng`); not used by `engine="rust"`.
+- `engine` (keyword-only): `"async"` (default), `"threads"` or `"rust"`, see [Engines](#engines).
 - `max_entries` (keyword-only): maximum number of selected members; `None` = unlimited.
 - `max_entry_size` (keyword-only): maximum uncompressed size of any single entry.
 - `max_total_uncompressed_size` (keyword-only): maximum total uncompressed size.
@@ -275,7 +280,8 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 
 ### 0.9.0
 - Add `engine="threads"` to `unzip` and `unzip_stream`: each entry is read, decompressed and written on a worker thread instead of block by block on the event loop. About 3x faster on the archives measured (see [Engines](#engines)), and it needs neither `aiofiles` nor `aiofile`. The default engine is unchanged.
-- The parsing and integrity checks for an entry now live in one place that does no file I/O, shared by both engines.
+- Add `engine="rust"`, backed by the optional `async-unzip-rs` extension (`pip install "async-unzip[rust]"`): the same threads, with each entry handled in Rust without the GIL.
+- The parsing and integrity checks for an entry now live in one place that does no file I/O, shared by the `async` and `threads` engines.
 
 ### 0.8.2
 - Stop every worker when one entry fails: entries in progress are abandoned at their next block, so nothing is still being written after `unzip` has raised.

@@ -82,3 +82,28 @@ jobs:
           pip install mypy
       - name: mypy
         run: mypy async_unzip
+
+  rust:
+    # The optional async-unzip-rs extension, built from rust/, with the whole
+    # suite run on every engine.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: rustfmt and clippy
+        working-directory: rust
+        run: |
+          cargo fmt --check
+          cargo clippy --locked -- -D warnings
+      - name: Install the package, the extension and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . ./rust
+          pip install -r requirements-dev.txt
+      - name: The rust engine is available
+        # Without this a broken build would only skip the rust tests.
+        run: python -c "import async_unzip.unzipper as u; assert 'rust' in u.AVAILABLE_ENGINES"
+      - name: Run tests (every engine)
+        run: pytest -q

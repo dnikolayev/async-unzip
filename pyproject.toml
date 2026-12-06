@@ -45,6 +45,7 @@ dev = [
 isal = ["isal"]
 zlib-ng = ["zlib-ng"]
 speedups = ["isal", "zlib-ng", "uvloop"]
+rust = ["async-unzip-rs"]
 
 [tool.setuptools]
 zip-safe = false
@@ -99,6 +100,10 @@ disable = [
     "unused-import",
     "use-implicit-booleaness-not-comparison",
 ]
+
+[tool.pylint.typecheck]
+# The optional extension: pylint cannot see inside it, installed or not.
+ignored-modules = ["async_unzip_rs"]
 
 [tool.pylint.design]
 max-args = 10

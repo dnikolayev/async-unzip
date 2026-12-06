@@ -201,6 +201,17 @@ except ImportError:  # pragma: no cover
 else:  # pragma: no cover
     _ZLIBNG_ERROR = getattr(_zlibng_module, "error", None)
 
+# The optional native engine. Its call interface is private to this package,
+# so an extension built for another interface version counts as missing.
+_RUST_API = 1
+try:  # pragma: no cover - optional dependency
+    import async_unzip_rs as _rs  # type: ignore[import-not-found]
+
+    if _rs.API != _RUST_API:
+        _rs = None  # type: ignore[assignment]
+except ImportError:  # pragma: no cover
+    _rs = None  # type: ignore[assignment]
+
 _AVAILABLE_BACKENDS = {
     "zlib": {
         "factory": _zlib_decompressobj,
@@ -286,13 +297,19 @@ LAST_USED_BACKEND = DEFAULT_BACKEND
 
 
 # "async": async file I/O, inflate on the event loop. "threads": each entry is
-# extracted whole on a worker thread, with plain files.
+# extracted whole on a worker thread, with plain files. "rust": the same
+# threads, with the entry's data handled by the async-unzip-rs extension.
 DEFAULT_ENGINE = "async"
-AVAILABLE_ENGINES = ("async", "threads")
+AVAILABLE_ENGINES = ("async", "threads") + (("rust",) if _rs else ())
 
 
 def _resolve_engine(name):
     engine = (name or DEFAULT_ENGINE).lower()
+    if engine == "rust" and _rs is None:
+        raise RuntimeError(
+            'engine="rust" needs a matching async-unzip-rs: '
+            'pip install -U "async-unzip[rust]"'
+        )
     if engine not in AVAILABLE_ENGINES:
         raise ValueError(
             f"Unknown engine '{engine}'. Available: {', '.join(AVAILABLE_ENGINES)}"
@@ -490,13 +507,33 @@ def _extract_entry_in_thread(  # pylint: disable=too-many-arguments
     debug,
     stop,
 ):
-    """Blocking twin of :func:`_extract_entry`, for a worker thread."""
+    """Blocking twin of :func:`_extract_entry`, for a worker thread.
+
+    Without a *factory* the entry's data is handled by the rust extension.
+    """
     file_name = in_file.filename
     destination, tmp_path = _plan_entry(in_file, root, created_dirs, debug)
     if tmp_path is None:
         return destination
 
     read_block = _select_buffer_size(in_file.file_size, user_buffer)
+    if factory is None:
+        with _moved_into_place(tmp_path, destination, error_types):
+            if not _rs.extract_entry(
+                zip_path,
+                file_name,
+                in_file.header_offset,
+                in_file.compress_size,
+                in_file.file_size,
+                in_file.CRC,
+                in_file.compress_type,
+                tmp_path,
+                read_block,
+                stop,
+            ):
+                raise asyncio.CancelledError  # stopped by the flag
+        return destination
+
     if in_file.compress_type == ZIP_STORED:
         body = _stored_steps(
             in_file.compress_size, read_block, file_name, in_file.CRC, stop
@@ -522,7 +559,7 @@ def _extract_entry_in_thread(  # pylint: disable=too-many-arguments
     return destination
 
 
-async def _extract_in_threads(extract, unique, results, worker_count):
+async def _extract_in_threads(extract, unique, results, worker_count, stop):
     """Run ``extract(entry, created_dirs, stop)`` for every entry on threads.
 
     The pool belongs to this call: exactly *worker_count* threads do the work,
@@ -530,7 +567,6 @@ async def _extract_in_threads(extract, unique, results, worker_count):
     """
     entries = iter(enumerate(unique))
     take = threading.Lock()
-    stop = threading.Event()
     created_dirs: Set[str] = set()
 
     def _worker():
@@ -599,6 +635,9 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
       ``max_workers`` worker threads, so several entries decompress at once
       and the event loop only waits. Needs neither ``aiofiles`` nor
       ``aiofile``.
+    - ``"rust"``: as ``"threads"``, with each entry read, decompressed,
+      checked and written by the optional ``async-unzip-rs`` extension
+      (``pip install "async-unzip[rust]"``). ``backend`` is not used.
 
     .. deprecated::
         ``__debug`` is a deprecated alias for ``debug`` and will be removed in
@@ -643,7 +682,9 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     results = [root] * len(unique)  # one slot per entry, in archive order
     worker_count = min(max(1, int(max_workers) if max_workers else 1), len(unique))
 
-    if engine_name == "threads":
+    if engine_name != "async":
+        if engine_name == "rust":
+            decompress_factory, error_types = None, ()
 
         def _extract(entry, created_dirs, stop):
             return _extract_entry_in_thread(
@@ -658,7 +699,8 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
                 stop,
             )
 
-        await _extract_in_threads(_extract, unique, results, worker_count)
+        stop = _rs.StopFlag() if engine_name == "rust" else threading.Event()
+        await _extract_in_threads(_extract, unique, results, worker_count, stop)
         return results
 
     entries = iter(enumerate(unique))

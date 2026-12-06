@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "async-unzip-rs"
+description = "Native extraction step for async-unzip (engine=\"rust\")"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Dmytro Nikolayev", email = "dnikolayev@gmail.com" }]
+keywords = ["async", "unzip", "zip"]
+dynamic = ["version"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: System :: Archiving :: Compression",
+]
+
+[project.urls]
+Homepage = "https://github.com/dnikolayev/async-unzip"
+
+[tool.maturin]
+module-name = "async_unzip_rs"

@@ -1,0 +1,16 @@
+# async-unzip-rs
+
+Native extraction step for [async-unzip](https://github.com/dnikolayev/async-unzip).
+It is not meant to be used on its own:
+
+```bash
+pip install "async-unzip[rust]"
+```
+
+```python
+await unzip("archive.zip", path="output", engine="rust")
+```
+
+async-unzip still reads the central directory, checks every entry name and
+chooses the destination. This extension does the rest for one entry with the
+GIL released: read, inflate (zlib-rs), CRC-32, write.

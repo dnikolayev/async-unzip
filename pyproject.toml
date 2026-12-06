@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+# setup.py builds the optional Rust extension with setuptools-rust.
+requires = ["setuptools>=61.0", "wheel", "setuptools-rust>=1.12"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -45,7 +46,6 @@ dev = [
 isal = ["isal"]
 zlib-ng = ["zlib-ng"]
 speedups = ["isal", "zlib-ng", "uvloop"]
-rust = ["async-unzip-rs"]
 
 [tool.setuptools]
 zip-safe = false
@@ -102,10 +102,33 @@ disable = [
 ]
 
 [tool.pylint.typecheck]
-# The optional extension: pylint cannot see inside it, installed or not.
-ignored-modules = ["async_unzip_rs"]
+# The optional extension: pylint cannot see inside it, built or not.
+ignored-modules = ["async_unzip._rs"]
 
 [tool.pylint.design]
 max-args = 10
 max-locals = 25
 max-positional-arguments = 10
+
+[tool.cibuildwheel]
+# The wheel is abi3: built once per platform with CPython 3.9, then tested on
+# every later CPython. Free-threaded builds get the pure-Python wheel.
+build = "cp3*"
+skip = "cp3??t-*"
+archs = "auto64"
+manylinux-x86_64-image = "manylinux2014"
+manylinux-aarch64-image = "manylinux2014"
+test-requires = ["pytest", "aiofiles"]
+test-command = [
+    # Without this a wheel whose extension does not load would only skip tests.
+    "python -c \"import async_unzip._rs\"",
+    "pytest -q -k rust {project}/tests",
+]
+
+[tool.cibuildwheel.linux]
+before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+environment = { PATH = "$HOME/.cargo/bin:$PATH" }
+
+[tool.cibuildwheel.macos.environment]
+# Rust's minimum, above the 10.9 that CPython 3.9 defaults to.
+MACOSX_DEPLOYMENT_TARGET = "10.12"

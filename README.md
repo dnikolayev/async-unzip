@@ -47,19 +47,21 @@ When `python-isal` or `zlib-ng` is installed you can opt into them via `backend=
 
 `engine` selects where the work for each entry runs. The call is awaited the same way with any of them.
 
-You do not have to pass it. Without the Rust extension a call uses `"async"`, as before. Once `async-unzip-rs` is installed the same call uses `"rust"`, with no change to your code:
-
-```bash
-pip install "async-unzip[rust]"
-```
+You do not have to pass it. On Linux, macOS and Windows `pip install async-unzip` installs a wheel that includes the Rust extension, and a call that names no engine uses `"rust"`, with no change to your code. Where the extension is missing ([see below](#where-the-rust-extension-is-available)) the same call uses `"async"`, as before.
 
 This holds for calls that pass `backend` too: the Rust engine has its own decompressor, so `backend` is checked but not used. Pass `engine="async"` or `engine="threads"` to keep a Python engine and its backend.
+
+To choose the engine without changing code, set the `ASYNC_UNZIP_ENGINE` environment variable. It applies to every call that names no engine:
+
+```bash
+ASYNC_UNZIP_ENGINE=async python your_app.py
+```
 
 | `engine` | What it does | Needs |
 | --- | --- | --- |
 | `"async"` | Reads and writes through `aiofiles`/`aiofile`; decompression runs on the event loop, one block at a time. | `aiofiles` or `aiofile` |
 | `"threads"` | Reads, decompresses and writes each entry on one of `max_workers` worker threads, so several entries decompress at once and the event loop only waits. | nothing |
-| `"rust"` | The same threads, with each entry read, decompressed, checked and written by a Rust extension that holds no GIL while it works. `backend` is not used. | `pip install "async-unzip[rust]"` |
+| `"rust"` | The same threads, with each entry read, decompressed, checked and written by a Rust extension that holds no GIL while it works. `backend` is not used. | a wheel with the extension |
 
 ```python
 asyncio.run(unzip('archive.zip', path='output', engine='threads'))
@@ -78,7 +80,15 @@ Best of 5 runs with 4 workers on synthetic archives (Apple M1 Max, Python 3.14, 
 
 Most of the gain comes from the threads. `rust` adds to it on archives of many small or medium files and makes no difference on a few large ones, where stdlib `zlib` already runs without the GIL.
 
-`async-unzip-rs` has one wheel per platform for CPython 3.9 and later: Linux (x86_64 and aarch64, glibc and musl), macOS (x86_64 and arm64) and Windows (x64). Elsewhere pip builds it from source, which needs a Rust toolchain.
+#### Where the Rust extension is available
+
+The wheels for CPython 3.9 and later on Linux (x86_64 and aarch64, glibc and musl), macOS (x86_64 and arm64) and Windows (x64) include it. Other platforms, PyPy and free-threaded CPython get a pure-Python wheel, with the `async` and `threads` engines only. A source install builds the extension when a Rust toolchain is present and leaves it out otherwise.
+
+```python
+from async_unzip import unzipper
+
+print(unzipper.AVAILABLE_ENGINES)  # ('async', 'threads', 'rust') with the extension
+```
 
 ## Usage Examples
 
@@ -118,7 +128,7 @@ asyncio.run(
 - `buffer_size`: override block size for reading each entry; defaults to auto.
 - `max_workers`: maximum concurrent extraction workers: coroutines with `engine="async"`, threads otherwise (minimum 1).
 - `backend`: decompressor choice (`zlib`, `python-isal`, `zlib-ng`) for the `async` and `threads` engines; checked but not used by `engine="rust"`.
-- `engine` (keyword-only): `"async"`, `"threads"` or `"rust"`, see [Engines](#engines). Default: `"rust"` when `async-unzip-rs` is installed, else `"async"`.
+- `engine` (keyword-only): `"async"`, `"threads"` or `"rust"`, see [Engines](#engines). Default: the `ASYNC_UNZIP_ENGINE` environment variable if set, else `"rust"` where the extension is installed, else `"async"`.
 - `max_entries` (keyword-only): maximum number of selected members; `None` = unlimited.
 - `max_entry_size` (keyword-only): maximum uncompressed size of any single entry.
 - `max_total_uncompressed_size` (keyword-only): maximum total uncompressed size.
@@ -287,8 +297,10 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 ## Changelog
 
 ### 0.9.0
-- Add `engine="threads"` to `unzip` and `unzip_stream`: each entry is read, decompressed and written on a worker thread instead of block by block on the event loop. About 3x faster on the archives measured (see [Engines](#engines)), and it needs neither `aiofiles` nor `aiofile`. The default engine is unchanged.
-- Add `engine="rust"`, backed by the optional `async-unzip-rs` extension: the same threads, with each entry handled in Rust without the GIL. Installing it (`pip install "async-unzip[rust]"`) is enough: every call that names no engine then uses it, and `backend` is no longer used by those calls. Without it nothing changes.
+- Add `engine="threads"` to `unzip` and `unzip_stream`: each entry is read, decompressed and written on a worker thread instead of block by block on the event loop. About 3x faster on the archives measured (see [Engines](#engines)), and it needs neither `aiofiles` nor `aiofile`.
+- Add `engine="rust"`: the same threads, with each entry handled by a Rust extension without the GIL. The wheels for Linux, macOS and Windows include the extension (see [where it is available](#where-the-rust-extension-is-available)).
+- **Changed default:** where the extension is installed, a call that names no engine now uses `"rust"` instead of `"async"`, and `backend` is no longer used by those calls. Set `ASYNC_UNZIP_ENGINE=async`, or pass `engine="async"`, to keep the previous behaviour. Without the extension nothing changes.
+- Add the `ASYNC_UNZIP_ENGINE` environment variable: the engine of every call that names none.
 - The parsing and integrity checks for an entry now live in one place that does no file I/O, shared by the `async` and `threads` engines.
 - Windows: a safe entry name is no longer refused as "escapes extraction directory" when another worker creates the output directory at the same moment.
 
@@ -377,3 +389,5 @@ import ordering, alongside black, flake8, pylint, mypy, and pytest.
 pip install -e . -r requirements-dev.txt
 pytest -q --cov=async_unzip --cov-fail-under=93
 ```
+
+`pip install -e .` also builds the Rust extension from `rust/` when `cargo` is on the PATH, and the tests then run on every engine. Set `ASYNC_UNZIP_PURE=1` for that command to leave the extension out.

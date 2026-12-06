@@ -20,7 +20,7 @@ OFF_LOOP = [
         "rust",
         marks=pytest.mark.skipif(
             "rust" not in unzipper.AVAILABLE_ENGINES,
-            reason="async-unzip-rs is not installed",
+            reason="the Rust extension is not built",
         ),
     ),
 ]
@@ -39,7 +39,7 @@ def test_unknown_engine_is_rejected(tmp_path):
         asyncio.run(unzipper.unzip(archive, tmp_path / "out", engine="bogus"))
 
 
-def test_the_extension_becomes_the_default_engine_once_installed(monkeypatch):
+def test_the_extension_is_the_default_engine_where_it_is_built(monkeypatch):
     monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", None)  # as shipped
     monkeypatch.setattr(unzipper, "_rs", None)
     assert unzipper._resolve_engine(None) == "async"
@@ -51,15 +51,35 @@ def test_the_extension_becomes_the_default_engine_once_installed(monkeypatch):
     assert unzipper._resolve_engine("async") == "async"
 
 
-def test_rust_engine_without_the_extension_says_what_to_install(tmp_path, monkeypatch):
+def test_the_environment_chooses_the_engine_of_an_unchanged_call(monkeypatch):
+    monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", None)  # as shipped
+    monkeypatch.setattr(unzipper, "_rs", object())
+    monkeypatch.setattr(unzipper, "AVAILABLE_ENGINES", ("async", "threads", "rust"))
+    monkeypatch.setenv("ASYNC_UNZIP_ENGINE", "async")
+    assert unzipper._resolve_engine(None) == "async"
+    assert unzipper._resolve_engine("rust") == "rust"  # the call still wins
+
+    monkeypatch.setenv("ASYNC_UNZIP_ENGINE", "bogus")
+    with pytest.raises(ValueError, match="Unknown engine 'bogus'"):
+        unzipper._resolve_engine(None)
+
+    monkeypatch.setenv("ASYNC_UNZIP_ENGINE", "")
+    assert unzipper._resolve_engine(None) == "rust"
+
+
+def test_rust_engine_without_the_extension_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr(unzipper, "_rs", None)
     archive = _archive(tmp_path / "a.zip", [("a.txt", b"x")])
-    with pytest.raises(RuntimeError, match="async-unzip-rs"):
+    with pytest.raises(RuntimeError, match="no compiled extension"):
         asyncio.run(unzipper.unzip(archive, tmp_path / "out", engine="rust"))
+    monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", None)
+    monkeypatch.setenv("ASYNC_UNZIP_ENGINE", "rust")
+    with pytest.raises(RuntimeError, match="no compiled extension"):
+        asyncio.run(unzipper.unzip(archive, tmp_path / "out"))
 
 
 @pytest.mark.skipif(
-    "rust" not in unzipper.AVAILABLE_ENGINES, reason="async-unzip-rs is not installed"
+    "rust" not in unzipper.AVAILABLE_ENGINES, reason="the Rust extension is not built"
 )
 def test_an_unchanged_call_goes_through_the_installed_extension(tmp_path, monkeypatch):
     monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", None)  # as shipped

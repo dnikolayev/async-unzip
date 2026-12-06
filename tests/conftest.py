@@ -7,8 +7,9 @@ from async_unzip import unzipper
 
 @pytest.fixture(autouse=True)
 def _async_unless_the_test_says_otherwise(monkeypatch):
-    """Keep an installed async-unzip-rs from choosing the engine under test."""
+    """Keep the built extension and the environment from choosing the engine."""
     monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", "async")
+    monkeypatch.delenv("ASYNC_UNZIP_ENGINE", raising=False)
 
 
 @pytest.fixture(params=["async", "threads", "rust"])
@@ -19,6 +20,6 @@ def engine(request, monkeypatch):
     ):
         pytest.skip("drives the async file shims directly")
     if request.param not in unzipper.AVAILABLE_ENGINES:
-        pytest.skip("async-unzip-rs is not installed")
+        pytest.skip("the Rust extension is not built")
     monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", request.param)
     return request.param

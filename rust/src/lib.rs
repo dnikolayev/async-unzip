@@ -214,12 +214,8 @@ fn copy_entry(
 
 /// Python extension module: the per-entry extraction step of async-unzip.
 #[pymodule]
-mod async_unzip_rs {
+mod _rs {
     use super::*;
-
-    /// Version of the call interface. async-unzip refuses any other value.
-    #[pymodule_export]
-    const API: u32 = 1;
 
     /// A flag another thread can set to stop extractions at their next block.
     #[pyclass(frozen)]

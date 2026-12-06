@@ -9,7 +9,8 @@ repository = "https://github.com/dnikolayev/async-unzip"
 publish = false
 
 [lib]
-name = "async_unzip_rs"
+# The module is async_unzip._rs: setup.py builds it into the package.
+name = "_rs"
 crate-type = ["cdylib"]
 
 [dependencies]

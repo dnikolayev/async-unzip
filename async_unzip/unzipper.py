@@ -222,14 +222,10 @@ except ImportError:  # pragma: no cover
 else:  # pragma: no cover
     _ZLIBNG_ERROR = getattr(_zlibng_module, "error", None)
 
-# The optional native engine. Its call interface is private to this package,
-# so an extension built for another interface version counts as missing.
-_RUST_API = 1
-try:  # pragma: no cover - optional dependency
-    import async_unzip_rs as _rs  # type: ignore[import-not-found]
-
-    if _rs.API != _RUST_API:
-        _rs = None  # type: ignore[assignment]
+# The native engine, built from rust/. The wheels for common platforms have
+# it; the pure-Python wheel and a source install without Rust do not.
+try:  # pragma: no cover - optional extension
+    from . import _rs  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover
     _rs = None  # type: ignore[assignment]
 
@@ -319,21 +315,23 @@ LAST_USED_BACKEND = DEFAULT_BACKEND
 
 # "async": async file I/O, inflate on the event loop. "threads": each entry is
 # extracted whole on a worker thread, with plain files. "rust": the same
-# threads, with the entry's data handled by the async-unzip-rs extension.
+# threads, with the entry's data handled by the compiled extension.
 # None lets each call choose, see _resolve_engine.
 DEFAULT_ENGINE: Optional[str] = None
 AVAILABLE_ENGINES = ("async", "threads") + (("rust",) if _rs else ())
+# Env var naming the engine of calls that pass none, with no code change.
+ENGINE_ENV = "ASYNC_UNZIP_ENGINE"
 
 
 def _resolve_engine(name):
-    # Installing async-unzip-rs is the opt-in: a call that names no engine
-    # then uses it, whatever backend it names.
+    # A call that names no engine uses the extension where it is built,
+    # whatever backend the call names.
     automatic = "rust" if _rs is not None else "async"
-    engine = (name or DEFAULT_ENGINE or automatic).lower()
+    engine = (name or DEFAULT_ENGINE or os.environ.get(ENGINE_ENV) or automatic).lower()
     if engine == "rust" and _rs is None:
         raise RuntimeError(
-            'engine="rust" needs a matching async-unzip-rs: '
-            'pip install -U "async-unzip[rust]"'
+            'engine="rust" is not available: this install of async-unzip '
+            "has no compiled extension"
         )
     if engine not in AVAILABLE_ENGINES:
         raise ValueError(
@@ -653,8 +651,9 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     - ``max_total_uncompressed_size``: maximum total uncompressed size.
 
     ``engine`` selects where the per-entry work runs (keyword-only). Left
-    out, it is ``"rust"`` when ``async-unzip-rs`` is installed, whatever
-    ``backend`` says, and ``"async"`` otherwise:
+    out, it is the ``ASYNC_UNZIP_ENGINE`` environment variable if that is
+    set; otherwise ``"rust"`` where the compiled extension is installed,
+    whatever ``backend`` says, and ``"async"`` where it is not:
 
     - ``"async"``: async file I/O through ``aiofiles``/``aiofile``;
       decompression runs on the event loop, one block at a time.
@@ -663,8 +662,8 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
       and the event loop only waits. Needs neither ``aiofiles`` nor
       ``aiofile``.
     - ``"rust"``: as ``"threads"``, with each entry read, decompressed,
-      checked and written by the optional ``async-unzip-rs`` extension
-      (``pip install "async-unzip[rust]"``). ``backend`` is not used.
+      checked and written by the compiled extension that the wheels for
+      common platforms include. ``backend`` is not used.
 
     .. deprecated::
         ``__debug`` is a deprecated alias for ``debug`` and will be removed in

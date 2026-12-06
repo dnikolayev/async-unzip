@@ -305,6 +305,22 @@ def _whitelist(files):
     return {files} if isinstance(files, str) else set(files)
 
 
+def _last_of_each_destination(root: Path, entries):
+    """Drop every entry that a later entry overwrites.
+
+    A ZIP may name one file several times (a repeated name, or another
+    spelling of it such as ``./x``); the last entry wins, as in the stdlib.
+    The kept entries stay in archive order. An unsafe name raises here, so
+    such an archive is refused before anything is written.
+    """
+    last = {}
+    for idx, info in enumerate(entries):
+        is_dir = info.is_dir()
+        last[_safe_destination(root, info.filename, is_dir), is_dir] = idx
+    keep = set(last.values())
+    return [info for idx, info in enumerate(entries) if idx in keep]
+
+
 def _should_extract(file_name, whitelist, regex_patterns) -> bool:
     """Return True when the entry should be extracted."""
     matches_whitelist = not whitelist or file_name in whitelist
@@ -647,8 +663,8 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
         max_total_uncompressed_size=max_total_uncompressed_size,
     )
 
-    # A ZIP may repeat a name; the last entry wins, as in the stdlib.
-    unique = list({info.filename: info for info in selected_entries}.values())
+    # In a thread: it resolves every path, which is blocking filesystem work.
+    unique = await asyncio.to_thread(_last_of_each_destination, root, selected_entries)
     entries = iter(enumerate(unique))
     results = [root] * len(unique)  # one slot per entry, in archive order
     created_dirs: Set[str] = set()
@@ -793,7 +809,7 @@ async def unzip_stream(
             )
 
             created_dirs: set = set()
-            for entry in selected_entries:
+            for entry in _last_of_each_destination(root, selected_entries):
                 file_name = entry.filename
                 unpack_filename_path = _safe_destination(
                     root, file_name, entry.is_dir()

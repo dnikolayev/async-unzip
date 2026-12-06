@@ -120,6 +120,27 @@ def test_duplicate_entry_name_last_one_wins(real_backend, tmp_path):
     assert (out / "dup.txt").read_bytes() == b"LAST"
 
 
+@pytest.mark.parametrize("workers", [1, 4])
+def test_last_entry_wins_with_another_spelling_in_between(
+    real_backend, tmp_path, workers
+):
+    # "./x.txt" is the same file as "x.txt". Extracted in order, as zipfile
+    # does, the last entry of the archive is the one left on disk.
+    archive = tmp_path / "alias.zip"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # zipfile: duplicate name
+        _archive(
+            archive,
+            [("x.txt", b"FIRST"), ("./x.txt", b"MIDDLE"), ("x.txt", b"LAST")],
+        )
+
+    out = tmp_path / "out"
+    written = asyncio.run(unzipper.unzip(str(archive), path=out, max_workers=workers))
+
+    assert (out / "x.txt").read_bytes() == b"LAST"
+    assert written == [(out / "x.txt").resolve()]
+
+
 def test_filters_accept_a_string_and_any_iterable(real_backend, tmp_path):
     archive = _archive(tmp_path / "a.zip", [("a.txt", b"x"), ("b.csv", b"y")])
 
@@ -160,12 +181,34 @@ def test_failure_stops_entries_in_progress(real_backend, tmp_path, monkeypatch):
         handle.writestr("stored.bin", big)
         handle.writestr("deflated.bin", big, zipfile.ZIP_DEFLATED, 1)
         infos = handle.infolist()
-    infos[0].CRC ^= 0xFFFFFFFF  # the first entry is corrupt
+    # An encrypted entry is refused before its worker awaits anything, so the
+    # failure is seen while the other two have at most opened their files:
+    # each still has over a hundred awaited reads to go, whatever the timing.
+    infos[0].flag_bits |= 0x1
     monkeypatch.setattr(unzipper, "_read_infolist", lambda _zf: infos)
     out = tmp_path / "out"
 
-    with pytest.raises(BadZipFile):
+    with pytest.raises(NotImplementedError):
         asyncio.run(unzipper.unzip(str(archive), path=out, max_workers=4))
 
     # The entries in progress were cut short, not finished first.
     assert list(out.iterdir()) == []
+
+
+def test_failure_starts_no_new_entries(real_backend, tmp_path, monkeypatch):
+    archive = tmp_path / "a.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("bad.txt", b"x")
+        for idx in range(50):
+            handle.writestr(f"empty{idx:02d}.txt", b"")
+        infos = handle.infolist()
+    infos[0].flag_bits |= 0x1  # refused before its worker awaits anything
+    monkeypatch.setattr(unzipper, "_read_infolist", lambda _zf: infos)
+    out = tmp_path / "out"
+
+    with pytest.raises(NotImplementedError):
+        asyncio.run(unzipper.unzip(str(archive), path=out, max_workers=4))
+
+    # An empty entry has no block to stop at, so the three entries the other
+    # workers had in hand may finish; none of the remaining 47 may start.
+    assert len(list(out.iterdir())) <= 3

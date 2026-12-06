@@ -3,7 +3,7 @@ Asynchronous unzipping of big files with low memory usage in Python
 Helps with big zip files unpacking (memory usage + buffer_size could be changed).
 Also, prevents having Asyncio Timeout errors especially in case of many workers using same CPU cores.
 
-Fully tested on Python 3.9 through 3.14.
+Fully tested on Python 3.9 through 3.15.
 
 Extraction is hardened against malicious archives: entry names that try to
 escape the destination directory ("Zip Slip", via `../` or absolute paths)

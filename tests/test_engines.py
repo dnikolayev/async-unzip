@@ -39,6 +39,20 @@ def test_unknown_engine_is_rejected(tmp_path):
         asyncio.run(unzipper.unzip(archive, tmp_path / "out", engine="bogus"))
 
 
+def test_the_extension_becomes_the_default_engine_once_installed(monkeypatch):
+    monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", None)  # as shipped
+    monkeypatch.setattr(unzipper, "_rs", None)
+    assert unzipper._resolve_engine(None) == "async"
+
+    monkeypatch.setattr(unzipper, "_rs", object())
+    monkeypatch.setattr(unzipper, "AVAILABLE_ENGINES", ("async", "threads", "rust"))
+    assert unzipper._resolve_engine(None) == "rust"
+    # Only the Python engines honour a backend the caller chose.
+    assert unzipper._resolve_engine(None, "zlib") == "async"
+    assert unzipper._resolve_engine("threads") == "threads"
+    assert unzipper._resolve_engine("async") == "async"
+
+
 def test_rust_engine_without_the_extension_says_what_to_install(tmp_path, monkeypatch):
     monkeypatch.setattr(unzipper, "_rs", None)
     archive = _archive(tmp_path / "a.zip", [("a.txt", b"x")])
@@ -49,7 +63,8 @@ def test_rust_engine_without_the_extension_says_what_to_install(tmp_path, monkey
 @pytest.mark.skipif(
     "rust" not in unzipper.AVAILABLE_ENGINES, reason="async-unzip-rs is not installed"
 )
-def test_rust_engine_hands_every_file_entry_to_the_extension(tmp_path, monkeypatch):
+def test_an_unchanged_call_goes_through_the_installed_extension(tmp_path, monkeypatch):
+    monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", None)  # as shipped
     real, names = unzipper._rs, []
 
     def extract_entry(zip_path, name, *rest):
@@ -65,12 +80,18 @@ def test_rust_engine_hands_every_file_entry_to_the_extension(tmp_path, monkeypat
         handle.writestr("empty/", b"")
     out = tmp_path / "out"
 
-    asyncio.run(unzipper.unzip(archive, out, engine="rust", max_workers=1))
+    asyncio.run(unzipper.unzip(archive, out, max_workers=1))
 
     assert names == ["stored.txt", "d/deflated.txt"]
     assert (out / "stored.txt").read_bytes() == b"s" * 3000
     assert (out / "d/deflated.txt").read_bytes() == b"d" * 3000
     assert (out / "empty").is_dir()
+
+    del names[:]
+    asyncio.run(unzipper.unzip(archive, tmp_path / "out2", backend="zlib"))
+
+    assert names == []  # a chosen backend keeps the call on the async engine
+    assert (tmp_path / "out2" / "d/deflated.txt").read_bytes() == b"d" * 3000
 
 
 @pytest.mark.parametrize("wbits", [-15, 15, 31], ids=["raw", "zlib", "gzip"])

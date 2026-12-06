@@ -47,9 +47,17 @@ When `python-isal` or `zlib-ng` is installed you can opt into them via `backend=
 
 `engine` selects where the work for each entry runs. The call is awaited the same way with any of them.
 
+You do not have to pass it. Without the Rust extension a call uses `"async"`, as before. Once `async-unzip-rs` is installed the same call uses `"rust"`, with no change to your code:
+
+```bash
+pip install "async-unzip[rust]"
+```
+
+A call that names a `backend` stays on `"async"`, because only the Python engines use it. Pass `engine` to choose yourself.
+
 | `engine` | What it does | Needs |
 | --- | --- | --- |
-| `"async"` (default) | Reads and writes through `aiofiles`/`aiofile`; decompression runs on the event loop, one block at a time. | `aiofiles` or `aiofile` |
+| `"async"` | Reads and writes through `aiofiles`/`aiofile`; decompression runs on the event loop, one block at a time. | `aiofiles` or `aiofile` |
 | `"threads"` | Reads, decompresses and writes each entry on one of `max_workers` worker threads, so several entries decompress at once and the event loop only waits. | nothing |
 | `"rust"` | The same threads, with each entry read, decompressed, checked and written by a Rust extension that holds no GIL while it works. `backend` is not used. | `pip install "async-unzip[rust]"` |
 
@@ -110,7 +118,7 @@ asyncio.run(
 - `buffer_size`: override block size for reading each entry; defaults to auto.
 - `max_workers`: maximum concurrent extraction workers: coroutines with `engine="async"`, threads otherwise (minimum 1).
 - `backend`: decompressor choice (`zlib`, `python-isal`, `zlib-ng`); not used by `engine="rust"`.
-- `engine` (keyword-only): `"async"` (default), `"threads"` or `"rust"`, see [Engines](#engines).
+- `engine` (keyword-only): `"async"`, `"threads"` or `"rust"`, see [Engines](#engines). Default: `"rust"` when `async-unzip-rs` is installed and no `backend` is given, else `"async"`.
 - `max_entries` (keyword-only): maximum number of selected members; `None` = unlimited.
 - `max_entry_size` (keyword-only): maximum uncompressed size of any single entry.
 - `max_total_uncompressed_size` (keyword-only): maximum total uncompressed size.
@@ -280,7 +288,7 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 
 ### 0.9.0
 - Add `engine="threads"` to `unzip` and `unzip_stream`: each entry is read, decompressed and written on a worker thread instead of block by block on the event loop. About 3x faster on the archives measured (see [Engines](#engines)), and it needs neither `aiofiles` nor `aiofile`. The default engine is unchanged.
-- Add `engine="rust"`, backed by the optional `async-unzip-rs` extension (`pip install "async-unzip[rust]"`): the same threads, with each entry handled in Rust without the GIL.
+- Add `engine="rust"`, backed by the optional `async-unzip-rs` extension: the same threads, with each entry handled in Rust without the GIL. Installing it (`pip install "async-unzip[rust]"`) is enough: calls that name neither an engine nor a backend then use it. Without it nothing changes.
 - The parsing and integrity checks for an entry now live in one place that does no file I/O, shared by the `async` and `threads` engines.
 - Windows: a safe entry name is no longer refused as "escapes extraction directory" when another worker creates the output directory at the same moment.
 

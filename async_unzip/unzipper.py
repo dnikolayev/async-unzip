@@ -320,12 +320,17 @@ LAST_USED_BACKEND = DEFAULT_BACKEND
 # "async": async file I/O, inflate on the event loop. "threads": each entry is
 # extracted whole on a worker thread, with plain files. "rust": the same
 # threads, with the entry's data handled by the async-unzip-rs extension.
-DEFAULT_ENGINE = "async"
+# None lets each call choose, see _resolve_engine.
+DEFAULT_ENGINE: Optional[str] = None
 AVAILABLE_ENGINES = ("async", "threads") + (("rust",) if _rs else ())
 
 
-def _resolve_engine(name):
-    engine = (name or DEFAULT_ENGINE).lower()
+def _resolve_engine(name, backend=None):
+    # Installing async-unzip-rs is the opt-in: a call that names no engine
+    # then uses it, unless it names a backend, which only the Python engines
+    # honour.
+    automatic = "rust" if _rs is not None and not backend else "async"
+    engine = (name or DEFAULT_ENGINE or automatic).lower()
     if engine == "rust" and _rs is None:
         raise RuntimeError(
             'engine="rust" needs a matching async-unzip-rs: '
@@ -648,9 +653,11 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     - ``max_entry_size``: maximum uncompressed size of any single entry.
     - ``max_total_uncompressed_size``: maximum total uncompressed size.
 
-    ``engine`` selects where the per-entry work runs (keyword-only):
+    ``engine`` selects where the per-entry work runs (keyword-only). Left
+    out, it is ``"rust"`` when ``async-unzip-rs`` is installed and no
+    ``backend`` is given, and ``"async"`` otherwise:
 
-    - ``"async"`` (default): async file I/O through ``aiofiles``/``aiofile``;
+    - ``"async"``: async file I/O through ``aiofiles``/``aiofile``;
       decompression runs on the event loop, one block at a time.
     - ``"threads"``: every entry is read, decompressed and written on one of
       ``max_workers`` worker threads, so several entries decompress at once
@@ -667,7 +674,7 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     debug = _resolve_debug(debug, __debug)
     file_whitelist = _whitelist(files)
     regex_patterns = _compile_patterns(regex_files)
-    engine_name = _resolve_engine(engine)
+    engine_name = _resolve_engine(engine, backend)
 
     if engine_name == "async" and async_open is None:
         raise RuntimeError(

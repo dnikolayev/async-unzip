@@ -5,6 +5,12 @@ import pytest
 from async_unzip import unzipper
 
 
+@pytest.fixture(autouse=True)
+def _async_unless_the_test_says_otherwise(monkeypatch):
+    """Keep an installed async-unzip-rs from choosing the engine under test."""
+    monkeypatch.setattr(unzipper, "DEFAULT_ENGINE", "async")
+
+
 @pytest.fixture(params=["async", "threads", "rust"])
 def engine(request, monkeypatch):
     """Run the test once per extraction engine, as the default engine."""

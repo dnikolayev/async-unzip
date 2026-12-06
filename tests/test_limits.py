@@ -10,6 +10,8 @@ import pytest
 
 from async_unzip import LimitExceeded, unzipper
 
+pytestmark = pytest.mark.usefixtures("engine")
+
 
 class _AsyncFile:
     def __init__(self, fp):

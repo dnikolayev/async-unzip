@@ -19,6 +19,8 @@ import pytest
 
 from async_unzip import unzipper
 
+pytestmark = pytest.mark.usefixtures("engine")
+
 
 def _run_with_timeout(coro_factory, timeout=15):
     """Run an async call in a daemon thread, failing if it never returns.
@@ -370,9 +372,7 @@ def test_probe_window_bits_bounds_its_output():
 
     tracemalloc.start()
     try:
-        bits = asyncio.run(
-            unzipper._probe_window_bits(data, (zlib.error,), zlib.decompressobj)
-        )
+        bits = unzipper._probe_window_bits(data, (zlib.error,), zlib.decompressobj)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -381,6 +381,7 @@ def test_probe_window_bits_bounds_its_output():
     assert peak < 4 << 20
 
 
+@pytest.mark.async_engine_only
 def test_unzip_runs_at_most_max_workers_tasks(tmp_path, monkeypatch):
     _configure_async_reader(monkeypatch)
     archive_path = tmp_path / "many.zip"

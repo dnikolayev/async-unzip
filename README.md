@@ -43,6 +43,30 @@ When `uvloop` is installed, its event loop policy is switched on automatically, 
 
 When `python-isal` or `zlib-ng` is installed you can opt into them via `backend="python-isal"` or `backend="zlib-ng"`; otherwise the stdlib `zlib` backend remains the default.
 
+### Engines
+
+`engine` selects where the work for each entry runs. The call is awaited the same way with either one.
+
+| `engine` | What it does | Needs |
+| --- | --- | --- |
+| `"async"` (default) | Reads and writes through `aiofiles`/`aiofile`; decompression runs on the event loop, one block at a time. | `aiofiles` or `aiofile` |
+| `"threads"` | Reads, decompresses and writes each entry on one of `max_workers` worker threads, so several entries decompress at once and the event loop only waits. | nothing |
+
+```python
+asyncio.run(unzip('archive.zip', path='output', engine='threads'))
+```
+
+Both engines run the same checks and give the same result. When an entry fails or the call is cancelled, each thread stops at its next block and `unzip` returns only after all of them have.
+
+Best of 3 runs with 4 workers on synthetic archives (Apple M1 Max, Python 3.14, stdlib `zlib`):
+
+| Archive | `async` | `threads` |
+| --- | --- | --- |
+| 8 files x 128 MB, deflate | 2.49 s | 0.78 s |
+| 2,000 files x 256 KB, deflate | 4.15 s | 1.26 s |
+| 20,000 files x 2 KB, deflate | 15.65 s | 5.86 s |
+| 4 files x 256 MB, stored | 0.81 s | 0.24 s |
+
 ## Usage Examples
 
 ```python
@@ -79,8 +103,9 @@ asyncio.run(
 - `files`: one exact filename, or an iterable of them, to whitelist.
 - `regex_files`: string or iterable of regex patterns used to include entries. When `files` is given as well, an entry must satisfy both.
 - `buffer_size`: override block size for reading each entry; defaults to auto.
-- `max_workers`: maximum concurrent extraction coroutines (minimum 1).
+- `max_workers`: maximum concurrent extraction workers: coroutines, or threads with `engine="threads"` (minimum 1).
 - `backend`: decompressor choice (`zlib`, `python-isal`, `zlib-ng`).
+- `engine` (keyword-only): `"async"` (default) or `"threads"`, see [Engines](#engines).
 - `max_entries` (keyword-only): maximum number of selected members; `None` = unlimited.
 - `max_entry_size` (keyword-only): maximum uncompressed size of any single entry.
 - `max_total_uncompressed_size` (keyword-only): maximum total uncompressed size.
@@ -165,6 +190,7 @@ async def download_and_extract_httpx_mem(url, target_dir):
 - `in_memory`: **deprecated** — buffers the whole archive in RAM, decompresses synchronously, and ignores `backend`/`max_workers`. Use the default spooled path (with `spool_dir`) instead.
 - `max_entries` / `max_entry_size` / `max_total_uncompressed_size` (keyword-only): same as `unzip`.
 - `max_archive_size` (keyword-only): cap on raw bytes read from the stream; raises `LimitExceeded` before an oversized download is fully consumed.
+- `engine` (keyword-only): passed on to `unzip` for the extraction; spooling the download still uses `aiofiles`/`aiofile`.
 - `debug`: enables the same DEBUG logging as `unzip` (`__debug` is a deprecated alias).
 
 Returns the list of paths written to disk. Note that `in_memory=True`
@@ -246,6 +272,10 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 ```
 
 ## Changelog
+
+### 0.9.0
+- Add `engine="threads"` to `unzip` and `unzip_stream`: each entry is read, decompressed and written on a worker thread instead of block by block on the event loop. About 3x faster on the archives measured (see [Engines](#engines)), and it needs neither `aiofiles` nor `aiofile`. The default engine is unchanged.
+- The parsing and integrity checks for an entry now live in one place that does no file I/O, shared by both engines.
 
 ### 0.8.2
 - Stop every worker when one entry fails: entries in progress are abandoned at their next block, so nothing is still being written after `unzip` has raised.

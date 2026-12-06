@@ -8,7 +8,10 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import AsyncIterable, Iterable, List, Optional, Set
 from zipfile import (
@@ -18,11 +21,20 @@ from zipfile import (
     ZipFile,
     is_zipfile,
 )
-from zlib import (
-    MAX_WBITS,
-    crc32 as _crc32,
-    decompressobj as _zlib_decompressobj,
-    error as ZLIB_error,
+from zlib import decompressobj as _zlib_decompressobj, error as ZLIB_error
+
+from ._steps import (  # noqa: F401 - re-exported for tests and old imports
+    DEFAULT_READ_BUFFER_SIZE,
+    LOCAL_FILE_HEADER_SIGNATURE,
+    LOCAL_FILE_HEADER_SIZE,
+    _deflate_steps,
+    _header_steps,
+    _probe_window_bits,
+    _read_local_header,
+    _run_steps,
+    _stored_steps,
+    _write_compressed_entry,
+    _write_stored_entry,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,8 +76,6 @@ def _maybe_enable_uvloop():
 
 _maybe_enable_uvloop()
 
-DEFAULT_READ_BUFFER_SIZE = 64 * 1024
-
 
 def _select_buffer_size(entry_size: int, user_buffer) -> int:
     if user_buffer:
@@ -78,8 +88,6 @@ def _select_buffer_size(entry_size: int, user_buffer) -> int:
     return DEFAULT_READ_BUFFER_SIZE
 
 
-LOCAL_FILE_HEADER_SIZE = 30
-LOCAL_FILE_HEADER_SIGNATURE = b"PK\x03\x04"
 # Bit 0 of the general purpose flag marks an entry as encrypted.
 _ENCRYPTED_FLAG = 0x1
 # Compression methods this extractor can decode (stored copy + deflate).
@@ -277,6 +285,21 @@ missed_modules = MISSED_MODULES
 LAST_USED_BACKEND = DEFAULT_BACKEND
 
 
+# "async": async file I/O, inflate on the event loop. "threads": each entry is
+# extracted whole on a worker thread, with plain files.
+DEFAULT_ENGINE = "async"
+AVAILABLE_ENGINES = ("async", "threads")
+
+
+def _resolve_engine(name):
+    engine = (name or DEFAULT_ENGINE).lower()
+    if engine not in AVAILABLE_ENGINES:
+        raise ValueError(
+            f"Unknown engine '{engine}'. Available: {', '.join(AVAILABLE_ENGINES)}"
+        )
+    return engine
+
+
 def _resolve_backend(name):
     backend_name = (name or DEFAULT_BACKEND).lower()
     if backend_name not in _AVAILABLE_BACKENDS:
@@ -343,166 +366,59 @@ def _resolve_debug(debug, legacy):
     return debug
 
 
-async def _read_local_header(src, file_name, debug=None):
-    """Read the local header and skip filename/extra blocks."""
-    header = await src.read(LOCAL_FILE_HEADER_SIZE)
-    if (
-        len(header) != LOCAL_FILE_HEADER_SIZE
-        or header[:4] != LOCAL_FILE_HEADER_SIGNATURE
-    ):
-        raise BadZipFile(f"Invalid local header for {file_name}")
+def _plan_entry(in_file, root, created_dirs, debug):
+    """Check one entry and prepare its directory, before any data is read.
 
-    name_length = int.from_bytes(header[26:28], "little")
-    extra_length = int.from_bytes(header[28:30], "little")
-    if debug:
-        logger.debug("Done FILEPATH seek: %s - %s", LOCAL_FILE_HEADER_SIZE, header)
-    if name_length:
-        filename_bytes = await src.read(name_length)
-        if debug:
-            logger.debug("Done FILENAME seek: %s - %s", name_length, filename_bytes)
-    if extra_length:
-        extra_bytes = await src.read(extra_length)
-        if debug:
-            logger.debug("Done EXTRA seek: %s %s", extra_length, extra_bytes)
-
-
-async def _write_stored_entry(
-    src, out, remaining, read_block, file_name, expected_crc=None, stop=None
-):
-    """Stream an uncompressed entry out to disk, verifying its CRC-32."""
-    running_crc = 0
-    while remaining > 0:
-        if stop and stop.is_set():
-            raise asyncio.CancelledError
-        chunk_size = read_block if remaining > read_block else remaining
-        buf = await src.read(chunk_size)
-        if not buf:
-            raise BadZipFile(f"Incomplete stored entry for {file_name}")
-        await out.write(buf)
-        running_crc = _crc32(buf, running_crc)
-        remaining -= len(buf)
-    if expected_crc is not None and running_crc != expected_crc:
-        raise BadZipFile(f"Bad CRC-32 for file {file_name!r}")
-
-
-async def _probe_window_bits(buf, error_types, factory, debug=None):
-    """Auto-detect window bits for compressed payloads."""
-    for window_bits in (-MAX_WBITS, MAX_WBITS | 16, MAX_WBITS):
-        try:
-            # Bound the output: a wrong guess fails on the stream header, and
-            # an unbounded probe would inflate the whole first block at once.
-            factory(window_bits).decompress(buf, DEFAULT_READ_BUFFER_SIZE)
-            if debug:
-                logger.debug("Try WindowBits: %s", window_bits)
-            return window_bits
-        except error_types:
-            if debug:
-                logger.debug("Failed WindowBits: %s", window_bits)
-            continue
-    raise ZLIB_error("Unable to detect compression window size")
-
-
-# pylint: disable=too-many-arguments
-# pylint: disable=too-many-positional-arguments
-async def _write_compressed_entry(
-    src,
-    out,
-    remaining,
-    read_block,
-    file_name,
-    error_types,
-    factory,
-    expected_size=None,
-    expected_crc=None,
-    debug=None,
-    stop=None,
-):
-    """Decompress a deflated entry while streaming to disk.
-
-    Output is flushed in ``read_block`` slices to cap peak memory (the
-    ``zlib``/``zlib-ng`` backends honour the per-call bound; ``python-isal``
-    caps each returned chunk but releases buffered output via ``flush()``).
-
-    Integrity is validated like the stdlib reader: decompression stops as soon
-    as the deflate end-of-stream marker is reached (so a declared
-    ``compress_size`` larger than the real stream cannot spin forever), the
-    stream must actually reach that marker, the decompressed length must equal
-    the declared ``expected_size``, and the running CRC-32 must match
-    ``expected_crc``. These catch corrupt, truncated, or size-/CRC-spoofed
-    entries; they are a consistency check, not a substitute for explicit
-    resource limits.
+    Returns the destination and the temporary path to extract into. The
+    latter is None for a directory entry, which is created here.
     """
-    if remaining == 0:
-        # No compressed payload: only consistent with an empty entry.
-        if expected_size:
-            raise BadZipFile(f"Truncated compressed entry for {file_name}")
-        await out.write(b"")
-        if expected_crc:
-            raise BadZipFile(f"Bad CRC-32 for file {file_name!r}")
-        return
-
-    buf = await src.read(min(read_block, remaining))
-    if not buf:
-        raise BadZipFile(f"Incomplete compressed entry for {file_name}")
-    remaining -= len(buf)
-
-    window_bits = await _probe_window_bits(buf, error_types, factory, debug=debug)
-    decomp = factory(window_bits)
+    file_name = in_file.filename
+    destination = _safe_destination(root, file_name, in_file.is_dir())
     if debug:
-        logger.debug("Incoming Length: %s", len(buf))
+        logger.debug("%s", in_file)
+        logger.debug("%s", destination)
 
-    produced = 0
-    running_crc = 0
+    if in_file.is_dir():
+        destination.mkdir(parents=True, exist_ok=True)
+        return destination, None
 
-    async def _drain(data):
-        nonlocal produced, running_crc
-        # Stop once the deflate stream ends; any trailing input is surplus
-        # from a lying compress_size and must not be fed back in (that spins
-        # forever on unconsumed_tail).
-        while data and not decomp.eof:
-            if stop and stop.is_set():
-                raise asyncio.CancelledError
-            chunk = decomp.decompress(data, read_block)
-            if chunk:
-                produced += len(chunk)
-                if expected_size is not None and produced > expected_size:
-                    raise BadZipFile(
-                        "Decompressed size exceeds declared size for " f"{file_name}"
-                    )
-                running_crc = _crc32(chunk, running_crc)
-                await out.write(chunk)
-            data = decomp.unconsumed_tail
+    _ensure_supported(in_file)
 
-    while buf:
-        await _drain(buf)
-        if decomp.eof or remaining <= 0:
-            break
-        buf = await src.read(min(read_block, remaining))
-        remaining -= len(buf)
-        if not buf and remaining > 0:
-            raise BadZipFile(f"Incomplete compressed entry for {file_name}")
-        if debug:
-            logger.debug("Length: %s", len(buf))
+    # A stored entry is copied verbatim, so its declared sizes must agree;
+    # a mismatch means a corrupt central directory. Checked before any file
+    # is created so a bad entry leaves nothing behind.
+    if (
+        in_file.compress_type == ZIP_STORED
+        and in_file.file_size != in_file.compress_size
+    ):
+        raise BadZipFile(f"Stored entry size mismatch for {file_name}")
 
-    tail = decomp.flush()
-    if tail:
-        produced += len(tail)
-        if expected_size is not None and produced > expected_size:
-            raise BadZipFile(f"Decompressed size exceeds declared size for {file_name}")
-        running_crc = _crc32(tail, running_crc)
-        await out.write(tail)
+    parent = destination.parent
+    parent_key = str(parent)
+    if parent_key not in created_dirs:
+        parent.mkdir(parents=True, exist_ok=True)
+        created_dirs.add(parent_key)
 
-    # Size and CRC are the authoritative integrity gates.
-    if expected_size is not None and produced != expected_size:
-        raise BadZipFile(f"Decompressed size mismatch for {file_name}")
-    if expected_crc is not None and running_crc != expected_crc:
-        raise BadZipFile(f"Bad CRC-32 for file {file_name!r}")
-    # A missing deflate end-of-stream marker only signals truncation when the
-    # size/CRC evidence cannot vouch for the output. Streams flushed with
-    # Z_SYNC_FLUSH decode fully yet never set eof; stdlib accepts them as long
-    # as the declared size and CRC check out, so we do too.
-    if not decomp.eof and (expected_size is None or expected_crc is None):
-        raise BadZipFile(f"Truncated compressed entry for {file_name}")
+    # Not mkstemp: that forces mode 0600 and lengthens the entry's own name.
+    return destination, parent / f"{secrets.token_hex(8)}.part"
+
+
+@contextmanager
+def _moved_into_place(tmp_path, destination, error_types):
+    """Extract atomically: the body streams into *tmp_path*, in the same
+    directory, and it is moved into place only after every integrity check
+    passes, so a failed CRC/size check never leaves a corrupt file behind.
+    """
+    try:
+        yield
+        os.replace(tmp_path, destination)
+    except BaseException as exc:
+        tmp_path.unlink(missing_ok=True)
+        if isinstance(exc, error_types) and not isinstance(exc, ZLIB_error):
+            # zlib-ng and isal have their own error class; report corrupt data
+            # as zlib.error whatever the backend, as the stdlib does.
+            raise ZLIB_error(str(exc)) from exc
+        raise
 
 
 async def _extract_entry(  # pylint: disable=too-many-arguments
@@ -518,38 +434,11 @@ async def _extract_entry(  # pylint: disable=too-many-arguments
 ):
     """Extract one entry; *stop* is an Event that aborts it at the next block."""
     file_name = in_file.filename
-    unpack_filename_path = _safe_destination(root, file_name, in_file.is_dir())
-    if debug:
-        logger.debug("%s", in_file)
-        logger.debug("%s", unpack_filename_path)
+    destination, tmp_path = _plan_entry(in_file, root, created_dirs, debug)
+    if tmp_path is None:
+        return destination
 
-    if in_file.is_dir():
-        unpack_filename_path.mkdir(parents=True, exist_ok=True)
-        return unpack_filename_path
-
-    _ensure_supported(in_file)
-
-    # A stored entry is copied verbatim, so its declared sizes must agree;
-    # a mismatch means a corrupt central directory. Checked before any file
-    # is created so a bad entry leaves nothing behind.
-    if (
-        in_file.compress_type == ZIP_STORED
-        and in_file.file_size != in_file.compress_size
-    ):
-        raise BadZipFile(f"Stored entry size mismatch for {file_name}")
-
-    parent = unpack_filename_path.parent
-    parent_key = str(parent)
-    if parent_key not in created_dirs:
-        parent.mkdir(parents=True, exist_ok=True)
-        created_dirs.add(parent_key)
-
-    # Extract atomically: stream into a temporary file in the same directory
-    # and move it into place only after every integrity check passes, so a
-    # failed CRC/size check never leaves a corrupt file at the destination.
-    # Not mkstemp: that forces mode 0600 and lengthens the entry's own name.
-    tmp_path = parent / f"{secrets.token_hex(8)}.part"
-    try:
+    with _moved_into_place(tmp_path, destination, error_types):
         async with async_open(zip_path, mode="rb") as src:
             if async_reader == "aiofile":
                 src.seek(in_file.header_offset)
@@ -587,15 +476,89 @@ async def _extract_entry(  # pylint: disable=too-many-arguments
                         debug=debug,
                         stop=stop,
                     )
-        os.replace(tmp_path, unpack_filename_path)
-    except BaseException as exc:
-        tmp_path.unlink(missing_ok=True)
-        if isinstance(exc, error_types) and not isinstance(exc, ZLIB_error):
-            # zlib-ng and isal have their own error class; report corrupt data
-            # as zlib.error whatever the backend, as the stdlib does.
-            raise ZLIB_error(str(exc)) from exc
-        raise
-    return unpack_filename_path
+    return destination
+
+
+def _extract_entry_in_thread(  # pylint: disable=too-many-arguments
+    zip_path,
+    in_file,
+    root,
+    user_buffer,
+    created_dirs,
+    error_types,
+    factory,
+    debug,
+    stop,
+):
+    """Blocking twin of :func:`_extract_entry`, for a worker thread."""
+    file_name = in_file.filename
+    destination, tmp_path = _plan_entry(in_file, root, created_dirs, debug)
+    if tmp_path is None:
+        return destination
+
+    read_block = _select_buffer_size(in_file.file_size, user_buffer)
+    if in_file.compress_type == ZIP_STORED:
+        body = _stored_steps(
+            in_file.compress_size, read_block, file_name, in_file.CRC, stop
+        )
+    else:
+        body = _deflate_steps(
+            in_file.compress_size,
+            read_block,
+            file_name,
+            error_types,
+            factory,
+            in_file.file_size,
+            in_file.CRC,
+            debug,
+            stop,
+        )
+    with _moved_into_place(tmp_path, destination, error_types):
+        with open(zip_path, "rb") as src:
+            src.seek(in_file.header_offset)
+            _run_steps(_header_steps(file_name, debug), src, None)
+            with open(tmp_path, "wb") as out:
+                _run_steps(body, src, out)
+    return destination
+
+
+async def _extract_in_threads(extract, unique, results, worker_count):
+    """Run ``extract(entry, created_dirs, stop)`` for every entry on threads.
+
+    The pool belongs to this call: exactly *worker_count* threads do the work,
+    whatever the size of the application's default executor.
+    """
+    entries = iter(enumerate(unique))
+    take = threading.Lock()
+    stop = threading.Event()
+    created_dirs: Set[str] = set()
+
+    def _worker():
+        while not stop.is_set():
+            with take:  # a shared iterator is not thread-safe without the GIL
+                idx, entry = next(entries, (None, None))
+            if entry is None:
+                return
+            try:
+                results[idx] = extract(entry, created_dirs, stop)
+            except asyncio.CancelledError:
+                return  # stopped half way because another entry failed
+            except BaseException:
+                stop.set()
+                raise
+
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(worker_count, thread_name_prefix="async-unzip")
+    try:
+        await asyncio.gather(
+            *(loop.run_in_executor(pool, _worker) for _ in range(worker_count))
+        )
+    finally:
+        # A thread cannot be cancelled: the flag ends each one at its next
+        # block. Wait for that off the loop, so nothing is still being written
+        # once this call has returned or raised.
+        stop.set()
+        await asyncio.to_thread(pool.shutdown)
 
 
 async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
@@ -612,6 +575,7 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     max_entries=None,
     max_entry_size=None,
     max_total_uncompressed_size=None,
+    engine=None,
 ) -> List[Path]:
     """Extract entries from a ZIP archive using async I/O.
 
@@ -627,6 +591,15 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     - ``max_entry_size``: maximum uncompressed size of any single entry.
     - ``max_total_uncompressed_size``: maximum total uncompressed size.
 
+    ``engine`` selects where the per-entry work runs (keyword-only):
+
+    - ``"async"`` (default): async file I/O through ``aiofiles``/``aiofile``;
+      decompression runs on the event loop, one block at a time.
+    - ``"threads"``: every entry is read, decompressed and written on one of
+      ``max_workers`` worker threads, so several entries decompress at once
+      and the event loop only waits. Needs neither ``aiofiles`` nor
+      ``aiofile``.
+
     .. deprecated::
         ``__debug`` is a deprecated alias for ``debug`` and will be removed in
         a future release.
@@ -634,10 +607,12 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     debug = _resolve_debug(debug, __debug)
     file_whitelist = _whitelist(files)
     regex_patterns = _compile_patterns(regex_files)
+    engine_name = _resolve_engine(engine)
 
-    if async_open is None:
+    if engine_name == "async" and async_open is None:
         raise RuntimeError(
-            "No async file backend available. Install aiofile or aiofiles."
+            "No async file backend available. Install aiofile or aiofiles, "
+            'or pass engine="threads".'
         )
 
     _, decompress_factory, error_types = _resolve_backend(backend)
@@ -665,8 +640,28 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
 
     # In a thread: it resolves every path, which is blocking filesystem work.
     unique = await asyncio.to_thread(_last_of_each_destination, root, selected_entries)
-    entries = iter(enumerate(unique))
     results = [root] * len(unique)  # one slot per entry, in archive order
+    worker_count = min(max(1, int(max_workers) if max_workers else 1), len(unique))
+
+    if engine_name == "threads":
+
+        def _extract(entry, created_dirs, stop):
+            return _extract_entry_in_thread(
+                zip_file,
+                entry,
+                root,
+                buffer_size,
+                created_dirs,
+                error_types,
+                decompress_factory,
+                debug,
+                stop,
+            )
+
+        await _extract_in_threads(_extract, unique, results, worker_count)
+        return results
+
+    entries = iter(enumerate(unique))
     created_dirs: Set[str] = set()
     stop = asyncio.Event()
 
@@ -685,7 +680,6 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
                 stop,
             )
 
-    worker_count = min(max(1, int(max_workers) if max_workers else 1), len(unique))
     tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
     try:
         await asyncio.gather(*tasks)
@@ -723,13 +717,15 @@ async def unzip_stream(
     max_entry_size=None,
     max_total_uncompressed_size=None,
     max_archive_size=None,
+    engine=None,
 ) -> List[Path]:
     """Extract a ZIP archive provided as an async stream of chunks.
 
     The incoming chunks are spooled to a temporary file (optionally inside
     ``spool_dir``) and then processed via :func:`unzip`. Supply the same
     filtering arguments as :func:`unzip` to limit extracted entries. Returns
-    the list of paths written to disk.
+    the list of paths written to disk. ``engine`` is passed on to
+    :func:`unzip`; the spooling itself always uses ``aiofiles``/``aiofile``.
 
     The ``max_entries``/``max_entry_size``/``max_total_uncompressed_size``
     limits behave as in :func:`unzip`. ``max_archive_size`` additionally caps
@@ -908,6 +904,7 @@ async def unzip_stream(
             max_entry_size=max_entry_size,
             max_total_uncompressed_size=max_total_uncompressed_size,
             debug=debug,
+            engine=engine,
         )
     finally:
         if temp_path is not None:

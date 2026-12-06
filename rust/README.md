@@ -8,8 +8,8 @@ pip install "async-unzip[rust]"
 ```
 
 Once it is installed, `unzip` and `unzip_stream` use it without any change to
-the calling code. A call that names a `backend` or another `engine` keeps the
-one it asked for.
+the calling code, including calls that pass `backend`. A call that names
+another `engine` keeps the one it asked for.
 
 async-unzip still reads the central directory, checks every entry name and
 chooses the destination. This extension does the rest for one entry with the

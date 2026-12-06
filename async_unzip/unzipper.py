@@ -325,11 +325,10 @@ DEFAULT_ENGINE: Optional[str] = None
 AVAILABLE_ENGINES = ("async", "threads") + (("rust",) if _rs else ())
 
 
-def _resolve_engine(name, backend=None):
+def _resolve_engine(name):
     # Installing async-unzip-rs is the opt-in: a call that names no engine
-    # then uses it, unless it names a backend, which only the Python engines
-    # honour.
-    automatic = "rust" if _rs is not None and not backend else "async"
+    # then uses it, whatever backend it names.
+    automatic = "rust" if _rs is not None else "async"
     engine = (name or DEFAULT_ENGINE or automatic).lower()
     if engine == "rust" and _rs is None:
         raise RuntimeError(
@@ -654,8 +653,8 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     - ``max_total_uncompressed_size``: maximum total uncompressed size.
 
     ``engine`` selects where the per-entry work runs (keyword-only). Left
-    out, it is ``"rust"`` when ``async-unzip-rs`` is installed and no
-    ``backend`` is given, and ``"async"`` otherwise:
+    out, it is ``"rust"`` when ``async-unzip-rs`` is installed, whatever
+    ``backend`` says, and ``"async"`` otherwise:
 
     - ``"async"``: async file I/O through ``aiofiles``/``aiofile``;
       decompression runs on the event loop, one block at a time.
@@ -674,7 +673,7 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     debug = _resolve_debug(debug, __debug)
     file_whitelist = _whitelist(files)
     regex_patterns = _compile_patterns(regex_files)
-    engine_name = _resolve_engine(engine, backend)
+    engine_name = _resolve_engine(engine)
 
     if engine_name == "async" and async_open is None:
         raise RuntimeError(

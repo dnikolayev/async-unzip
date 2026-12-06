@@ -47,8 +47,6 @@ def test_the_extension_becomes_the_default_engine_once_installed(monkeypatch):
     monkeypatch.setattr(unzipper, "_rs", object())
     monkeypatch.setattr(unzipper, "AVAILABLE_ENGINES", ("async", "threads", "rust"))
     assert unzipper._resolve_engine(None) == "rust"
-    # Only the Python engines honour a backend the caller chose.
-    assert unzipper._resolve_engine(None, "zlib") == "async"
     assert unzipper._resolve_engine("threads") == "threads"
     assert unzipper._resolve_engine("async") == "async"
 
@@ -90,8 +88,10 @@ def test_an_unchanged_call_goes_through_the_installed_extension(tmp_path, monkey
     del names[:]
     asyncio.run(unzipper.unzip(archive, tmp_path / "out2", backend="zlib"))
 
-    assert names == []  # a chosen backend keeps the call on the async engine
+    assert sorted(names) == ["d/deflated.txt", "stored.txt"]  # backend or not
     assert (tmp_path / "out2" / "d/deflated.txt").read_bytes() == b"d" * 3000
+    with pytest.raises(ValueError, match="Unknown backend"):
+        asyncio.run(unzipper.unzip(archive, tmp_path / "out3", backend="nope"))
 
 
 @pytest.mark.parametrize("wbits", [-15, 15, 31], ids=["raw", "zlib", "gzip"])

@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 try:  # pragma: no cover - optional dependency
     import uvloop
 except ImportError:  # pragma: no cover
-    uvloop = None
+    uvloop = None  # type: ignore[assignment]
 
 # Env var to opt out of the automatic uvloop policy (any non-empty value).
 NO_UVLOOP_ENV = "ASYNC_UNZIP_NO_UVLOOP"

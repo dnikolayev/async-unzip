@@ -267,3 +267,27 @@ def test_unzip_stream_passes_the_engine_on(tmp_path, monkeypatch):
     asyncio.run(unzipper.unzip_stream(chunks(), out, engine="threads"))
 
     assert (out / "a.txt").read_bytes() == b"streamed"
+
+
+@pytest.mark.skipif(
+    "rust" not in unzipper.AVAILABLE_ENGINES, reason="the Rust extension is not built"
+)
+def test_rust_stored_entry_checks_actual_bytes_copied(tmp_path):
+    archive = tmp_path / "a.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as handle:
+        handle.writestr("s.bin", b"hello")
+        info = handle.infolist()[0]
+    tmp_out = tmp_path / "out.part"
+    with pytest.raises(zipfile.BadZipFile, match="Decompressed size mismatch"):
+        unzipper._rs.extract_entry(
+            archive,
+            info.filename,
+            info.header_offset,
+            info.compress_size,
+            info.file_size + 1,
+            info.CRC,
+            info.compress_type,
+            tmp_out,
+            64,
+            unzipper._rs.StopFlag(),
+        )

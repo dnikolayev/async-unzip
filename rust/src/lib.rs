@@ -131,9 +131,9 @@ fn copy_entry(
             }
             hasher.update(&input[..got]);
             out.write_all(&input[..got])?;
+            produced += got as u64;
             remaining -= got as u64;
         }
-        produced = entry.file_size;
     } else if remaining == 0 {
         // No compressed payload: only consistent with an empty entry.
         if entry.file_size != 0 {

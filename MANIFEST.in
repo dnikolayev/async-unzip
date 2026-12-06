@@ -1,6 +1,6 @@
 include README.md
 include LICENSE
-include rust/Cargo.toml rust/Cargo.lock
+include rust/Cargo.toml rust/Cargo.lock rust/THIRD_PARTY_LICENSES.txt
 recursive-include rust/src *.rs
 prune tests
 prune venv

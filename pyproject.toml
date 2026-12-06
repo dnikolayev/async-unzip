@@ -9,7 +9,7 @@ description = "Async unzipping to prevent asyncio timeout errors and decrease th
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "rust/THIRD_PARTY_LICENSES.txt"]
 authors = [{ name = "Dmytro Nikolayev", email = "dnikolayev@gmail.com" }]
 keywords = ["async", "unzip"]
 dynamic = ["version"]

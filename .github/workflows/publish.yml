@@ -60,7 +60,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip build twine
           python -m build
-          twine check dist/*
+          twine check --strict dist/*
           ls dist/*.tar.gz dist/*-py3-none-any.whl
 
       - name: Verify version matches the release tag
@@ -101,10 +101,59 @@ jobs:
           path: wheelhouse/*.whl
           retention-days: 1
 
+  check-dist:
+    name: Validate merged distributions
+    needs: [build, wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist*
+          merge-multiple: true
+          path: dist/
+
+      - name: Verify expected artifacts and metadata
+        run: |
+          ls -la dist/
+          python -m pip install --upgrade pip twine
+          twine check --strict dist/*
+          python - <<'PY'
+          import glob, tarfile, zipfile
+          files = sorted(glob.glob("dist/*"))
+          expected_patterns = [
+              "dist/*.tar.gz",
+              "dist/*-py3-none-any.whl",
+              "dist/*-cp39-abi3-manylinux*_x86_64*.whl",
+              "dist/*-cp39-abi3-manylinux*_aarch64*.whl",
+              "dist/*-cp39-abi3-musllinux*_x86_64*.whl",
+              "dist/*-cp39-abi3-musllinux*_aarch64*.whl",
+              "dist/*-cp39-abi3-macosx_*_x86_64.whl",
+              "dist/*-cp39-abi3-macosx_*_arm64.whl",
+              "dist/*-cp39-abi3-win_amd64.whl",
+          ]
+          assert len(files) == len(expected_patterns), f"expected {len(expected_patterns)} files, got {files}"
+          for pat in expected_patterns:
+              matches = glob.glob(pat)
+              assert len(matches) == 1, f"pattern {pat!r} matched {matches}"
+          for whl in glob.glob("dist/*-cp39-abi3-*.whl"):
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+                  assert any(n.endswith("licenses/LICENSE") for n in names), whl
+                  assert any(n.endswith("licenses/rust/THIRD_PARTY_LICENSES.txt") for n in names), whl
+          sdist = glob.glob("dist/*.tar.gz")[0]
+          with tarfile.open(sdist) as tf:
+              assert any(n.endswith("/rust/THIRD_PARTY_LICENSES.txt") for n in tf.getnames()), sdist
+          print(f"Verified {len(files)} distribution files.")
+          PY
+
   publish:
     name: Publish to PyPI
     if: github.event_name == 'release'
-    needs: [build, wheels]
+    needs: [build, wheels, check-dist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

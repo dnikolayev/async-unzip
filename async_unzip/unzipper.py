@@ -673,7 +673,7 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
       ``aiofile``.
     - ``"rust"``: as ``"threads"``, with each entry read, decompressed,
       checked and written by the compiled extension that the wheels for
-      common platforms include. ``backend`` is not used.
+      common platforms include. ``backend`` is checked but not used.
 
     .. deprecated::
         ``__debug`` is a deprecated alias for ``debug`` and will be removed in
@@ -815,7 +815,7 @@ async def unzip_stream(
         ``in_memory=True`` is deprecated and will be removed in 1.0.0. It
         buffers the whole archive in RAM, decompresses each entry
         synchronously via the stdlib ``zipfile`` reader (blocking the event
-        loop), and ignores ``backend`` and ``max_workers``. Use the default
+        loop), and ignores ``backend``, ``max_workers`` and ``engine``. Use the default
         spooled path instead; point ``spool_dir`` at any writable location to
         control where the temporary archive is stored.
 
@@ -930,7 +930,7 @@ async def unzip_stream(
         warnings.warn(
             "unzip_stream(in_memory=True) is deprecated and will be removed "
             "in 1.0.0: it buffers the whole archive in RAM, decompresses "
-            "synchronously, and ignores the backend/max_workers options. Use "
+            "synchronously, and ignores the backend/max_workers/engine options. Use "
             "the default spooled path (optionally with spool_dir) instead.",
             DeprecationWarning,
             stacklevel=2,

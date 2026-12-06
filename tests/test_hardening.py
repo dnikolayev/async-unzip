@@ -8,6 +8,7 @@ decompression with a declared-size guard, and the extracted-path return value.
 # pylint: disable=protected-access,missing-function-docstring
 
 import asyncio
+import os
 import threading
 import tracemalloc
 import zipfile
@@ -18,6 +19,8 @@ from zipfile import BadZipFile
 import pytest
 
 from async_unzip import unzipper
+
+pytestmark = pytest.mark.usefixtures("engine")
 
 
 def _run_with_timeout(coro_factory, timeout=15):
@@ -155,6 +158,55 @@ def test_safe_destination_rejects_escapes(tmp_path, evil_name):
 def test_safe_destination_lets_a_directory_entry_name_the_root(tmp_path):
     root = tmp_path / "out"
     assert unzipper._safe_destination(root, "a/../", True) == root
+
+
+def test_safe_destination_accepts_the_extended_length_prefix(tmp_path, monkeypatch):
+    # What Windows' resolve() returns when the path changed on disk while it
+    # looked, as when another worker creates the parent directory.
+    root = (tmp_path / "out").resolve()
+    resolve = Path.resolve
+    monkeypatch.setattr(
+        Path, "resolve", lambda self, *args: Path("\\\\?\\" + str(resolve(self, *args)))
+    )
+
+    assert unzipper._safe_destination(root, "a/b.txt") == root / "a" / "b.txt"
+    with pytest.raises(BadZipFile):
+        unzipper._safe_destination(root, "../escape.txt")
+
+
+@pytest.mark.parametrize(
+    "resolved, plain",
+    [
+        ("\\\\?\\C:\\out\\f.txt", "C:\\out\\f.txt"),
+        ("\\\\?\\UNC\\server\\share\\f.txt", "\\\\server\\share\\f.txt"),
+        ("C:\\out\\f.txt", "C:\\out\\f.txt"),
+        ("/out/f.txt", "/out/f.txt"),
+    ],
+)
+def test_without_extended_prefix(resolved, plain):
+    assert unzipper._without_extended_prefix(resolved) == plain
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path resolution")
+def test_a_directory_created_during_resolve_is_not_an_escape(tmp_path, monkeypatch):
+    import ntpath  # pylint: disable=import-outside-toplevel
+
+    root = (tmp_path / "out").resolve()  # does not exist yet
+    final_path_name = ntpath._getfinalpathname
+    failed = []
+
+    def created_after_the_first_look(path):
+        try:
+            return final_path_name(path)
+        except OSError:
+            if not failed:
+                failed.append(path)
+                root.mkdir()  # what another worker thread does at this moment
+            raise
+
+    monkeypatch.setattr(ntpath, "_getfinalpathname", created_after_the_first_look)
+
+    assert unzipper._safe_destination(root, "f.txt") == root / "f.txt"
 
 
 @pytest.mark.parametrize("backend", unzipper.AVAILABLE_BACKENDS)
@@ -370,9 +422,7 @@ def test_probe_window_bits_bounds_its_output():
 
     tracemalloc.start()
     try:
-        bits = asyncio.run(
-            unzipper._probe_window_bits(data, (zlib.error,), zlib.decompressobj)
-        )
+        bits = unzipper._probe_window_bits(data, (zlib.error,), zlib.decompressobj)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -381,6 +431,7 @@ def test_probe_window_bits_bounds_its_output():
     assert peak < 4 << 20
 
 
+@pytest.mark.async_engine_only
 def test_unzip_runs_at_most_max_workers_tasks(tmp_path, monkeypatch):
     _configure_async_reader(monkeypatch)
     archive_path = tmp_path / "many.zip"

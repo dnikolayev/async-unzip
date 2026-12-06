@@ -19,11 +19,17 @@ import pytest
 
 from async_unzip import unzipper
 
+pytestmark = pytest.mark.usefixtures("engine")
+
 FIXTURE = Path(__file__).parent / "test_files" / "fixture_delta.zip"
 
 
 @pytest.fixture(params=["aiofiles", "aiofile"])
-def real_backend(request, monkeypatch):
+def real_backend(request, monkeypatch, engine):
+    if engine == "threads":
+        if request.param != "aiofiles":
+            pytest.skip("the threads engine uses no async file backend")
+        return
     opener = {
         "aiofiles": unzipper._AIOFILES_OPEN,
         "aiofile": unzipper._AIOFILE_OPEN,
@@ -181,20 +187,24 @@ def test_failure_stops_entries_in_progress(real_backend, tmp_path, monkeypatch):
         handle.writestr("stored.bin", big)
         handle.writestr("deflated.bin", big, zipfile.ZIP_DEFLATED, 1)
         infos = handle.infolist()
-    # An encrypted entry is refused before its worker awaits anything, so the
+    # An encrypted entry is refused before its worker reads anything, so the
     # failure is seen while the other two have at most opened their files:
-    # each still has over a hundred awaited reads to go, whatever the timing.
+    # with 64-byte blocks each still has over a hundred thousand to go.
     infos[0].flag_bits |= 0x1
     monkeypatch.setattr(unzipper, "_read_infolist", lambda _zf: infos)
     out = tmp_path / "out"
 
     with pytest.raises(NotImplementedError):
-        asyncio.run(unzipper.unzip(str(archive), path=out, max_workers=4))
+        asyncio.run(
+            unzipper.unzip(str(archive), path=out, max_workers=4, buffer_size=64)
+        )
 
-    # The entries in progress were cut short, not finished first.
-    assert list(out.iterdir()) == []
+    # The entries in progress were cut short, not finished first. (On the
+    # threads engine the failure can come before anything was created.)
+    assert not out.exists() or list(out.iterdir()) == []
 
 
+@pytest.mark.async_engine_only  # threads really run at once: no fixed bound
 def test_failure_starts_no_new_entries(real_backend, tmp_path, monkeypatch):
     archive = tmp_path / "a.zip"
     with zipfile.ZipFile(archive, "w") as handle:

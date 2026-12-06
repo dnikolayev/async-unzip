@@ -48,6 +48,25 @@ jobs:
         # importable here, so it is the highest, most stable measurement).
         run: pytest -q --cov=async_unzip --cov-fail-under=93
 
+  windows:
+    # Paths resolve differently here: drive letters, \\?\ prefixes, no modes.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: pytest -q
+
   lint:
     runs-on: ubuntu-latest
     steps:

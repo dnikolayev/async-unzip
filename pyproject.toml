@@ -70,6 +70,9 @@ known_first_party = ["async_unzip"]
 combine_as_imports = true
 
 [tool.pytest.ini_options]
+markers = [
+    "async_engine_only: the test drives the async file shims, so it has no threads-engine variant",
+]
 filterwarnings = [
     # in_memory=True is deprecated; its dedicated test asserts the warning,
     # the rest of the in_memory coverage should stay quiet.

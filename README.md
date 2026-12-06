@@ -282,6 +282,7 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 - Add `engine="threads"` to `unzip` and `unzip_stream`: each entry is read, decompressed and written on a worker thread instead of block by block on the event loop. About 3x faster on the archives measured (see [Engines](#engines)), and it needs neither `aiofiles` nor `aiofile`. The default engine is unchanged.
 - Add `engine="rust"`, backed by the optional `async-unzip-rs` extension (`pip install "async-unzip[rust]"`): the same threads, with each entry handled in Rust without the GIL.
 - The parsing and integrity checks for an entry now live in one place that does no file I/O, shared by the `async` and `threads` engines.
+- Windows: a safe entry name is no longer refused as "escapes extraction directory" when another worker creates the output directory at the same moment.
 
 ### 0.8.2
 - Stop every worker when one entry fails: entries in progress are abandoned at their next block, so nothing is still being written after `unzip` has raised.

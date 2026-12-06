@@ -577,9 +577,18 @@ async def _extract_in_threads(extract, unique, results, worker_count):
     finally:
         # A thread cannot be cancelled: the flag ends each one at its next
         # block. Wait for that off the loop, so nothing is still being written
-        # once this call has returned or raised.
+        # once this call has returned or raised. A cancellation that arrives
+        # during the wait is raised after it, not instead of it.
         stop.set()
-        await asyncio.to_thread(pool.shutdown)
+        shutdown = asyncio.ensure_future(asyncio.to_thread(pool.shutdown))
+        cancelled = None
+        while not shutdown.done():
+            try:
+                await asyncio.shield(shutdown)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
 
 
 async def unzip(  # pylint: disable=too-many-locals,too-many-arguments

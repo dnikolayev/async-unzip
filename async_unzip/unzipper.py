@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import importlib
 import io
 import logging
 import os
@@ -225,9 +226,9 @@ else:  # pragma: no cover
 # The native engine, built from rust/. The wheels for common platforms have
 # it; the pure-Python wheel and a source install without Rust do not.
 try:  # pragma: no cover - optional extension
-    from . import _rs  # type: ignore[attr-defined]
+    _rs = importlib.import_module("async_unzip._rs")
 except ImportError:  # pragma: no cover
-    _rs = None  # type: ignore[assignment]
+    _rs = None  # type: ignore[assignment]  # pylint: disable=invalid-name
 
 _AVAILABLE_BACKENDS = {
     "zlib": {

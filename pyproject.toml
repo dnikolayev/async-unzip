@@ -101,10 +101,6 @@ disable = [
     "use-implicit-booleaness-not-comparison",
 ]
 
-[tool.pylint.typecheck]
-# The optional extension: pylint cannot see inside it, built or not.
-ignored-modules = ["async_unzip._rs"]
-
 [tool.pylint.design]
 max-args = 10
 max-locals = 25

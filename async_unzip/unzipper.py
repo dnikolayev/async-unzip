@@ -144,6 +144,19 @@ def _enforce_limits(
             )
 
 
+# Windows' extended-length path prefix, and its form for network shares.
+_EXTENDED_PREFIX = "\\\\?\\"
+_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
+
+
+def _without_extended_prefix(path: str) -> str:
+    if path.startswith(_EXTENDED_UNC_PREFIX):
+        return "\\\\" + path[len(_EXTENDED_UNC_PREFIX) :]
+    if path.startswith(_EXTENDED_PREFIX):
+        return path[len(_EXTENDED_PREFIX) :]
+    return path
+
+
 def _safe_destination(root: Path, file_name: str, is_dir: bool = False) -> Path:
     """Resolve *file_name* under *root*, rejecting path traversal.
 
@@ -153,6 +166,14 @@ def _safe_destination(root: Path, file_name: str, is_dir: bool = False) -> Path:
     callers do it once per archive, not once per entry).
     """
     candidate = (root / file_name).resolve()
+    # On Windows resolve() leaves the \\?\ prefix on when the path changes on
+    # disk while it looks, as when another worker creates a parent directory.
+    # It is the same path, but would not compare as being under *root*.
+    resolved = str(candidate)
+    if resolved.startswith(_EXTENDED_PREFIX) and not str(root).startswith(
+        _EXTENDED_PREFIX
+    ):
+        candidate = Path(_without_extended_prefix(resolved))
     # Only a directory entry may name the extraction directory itself.
     if root not in candidate.parents and not (is_dir and candidate == root):
         raise BadZipFile(

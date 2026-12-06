@@ -221,6 +221,35 @@ def test_cancelling_an_off_loop_engine_stops_its_threads(tmp_path, engine_name):
     assert len(written) < len(entries)
 
 
+def test_a_second_cancellation_still_waits_for_the_threads():
+    started, release, finished = threading.Event(), threading.Event(), []
+
+    def extract(entry, _created_dirs, _stop):
+        started.set()
+        release.wait(5)  # a worker in the middle of a block
+        finished.append(entry)
+
+    async def scenario():
+        task = asyncio.ensure_future(
+            unzipper._extract_in_threads(extract, ["a"], [None], 1, threading.Event())
+        )
+        await asyncio.to_thread(started.wait, 5)
+        task.cancel()  # ends the gather: the call now waits for its pool
+        await asyncio.sleep(0.05)
+        task.cancel()  # must not end that wait
+        await asyncio.sleep(0.05)
+        returned_early = task.done()
+        release.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return returned_early, task.cancelled()
+
+    returned_early, cancelled = asyncio.run(scenario())
+    assert not returned_early
+    assert cancelled
+    assert finished == ["a"]
+
+
 def test_unzip_stream_passes_the_engine_on(tmp_path, monkeypatch):
     archive = _archive(tmp_path / "a.zip", [("a.txt", b"streamed")])
     if unzipper.async_open is None:

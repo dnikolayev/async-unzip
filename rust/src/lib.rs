@@ -146,6 +146,9 @@ fn copy_entry(
         let mut inflater: Option<Decompress> = None;
         let mut done = false;
         while !done && remaining > 0 {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
             let want = (input.len() as u64).min(remaining) as usize;
             let got = read_up_to(src, &mut input[..want])?;
             if got == 0 {

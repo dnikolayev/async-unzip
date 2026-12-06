@@ -210,15 +210,15 @@ async def download_and_extract_httpx_mem(url, target_dir):
 - `max_workers`: concurrency cap reused when extracting from the spooled file.
 - `backend`: decompressor name (`zlib`, `python-isal`, `zlib-ng`).
 - `spool_dir`: optional directory for temporary storage (defaults to system temp).
-- `in_memory`: **deprecated** — buffers the whole archive in RAM, decompresses synchronously, and ignores `backend`/`max_workers`. Use the default spooled path (with `spool_dir`) instead.
+- `in_memory`: **deprecated** — buffers the whole archive in RAM, decompresses synchronously, and ignores `backend`/`max_workers`/`engine`. Use the default spooled path (with `spool_dir`) instead.
 - `max_entries` / `max_entry_size` / `max_total_uncompressed_size` (keyword-only): same as `unzip`.
 - `max_archive_size` (keyword-only): cap on raw bytes read from the stream; raises `LimitExceeded` before an oversized download is fully consumed.
-- `engine` (keyword-only): passed on to `unzip` for the extraction; spooling the download still uses `aiofiles`/`aiofile`.
+- `engine` (keyword-only): passed on to `unzip` for the extraction; not used with `in_memory=True`. Spooling the download still uses `aiofiles`/`aiofile`.
 - `debug`: enables the same DEBUG logging as `unzip` (`__debug` is a deprecated alias).
 
 Returns the list of paths written to disk. Note that `in_memory=True`
 decompresses each entry synchronously via the stdlib `zipfile` reader, so the
-`backend` and `max_workers` options only affect the default (spooled) path.
+`backend`, `max_workers` and `engine` options only affect the default (spooled) path.
 
 ### Optional backends
 

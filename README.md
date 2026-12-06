@@ -62,13 +62,12 @@ asyncio.run(
     )
 )
 
-# Specify a whitelist of files and a regex filter
+# Extract only the entries whose name matches a regex
 asyncio.run(
     unzipper.unzip(
         "archive.zip",
         path="filtered",
-        files=["docs/readme.txt"],
-        regex_files=[r"images/.*\\.png$"],
+        regex_files=[r"images/.*\.png$"],
     )
 )
 ```
@@ -78,7 +77,7 @@ asyncio.run(
 - `zip_file`: path-like reference to the ZIP archive.
 - `path`: optional extraction root (defaults to current working directory).
 - `files`: one exact filename, or an iterable of them, to whitelist.
-- `regex_files`: string or iterable of regex patterns used to include entries.
+- `regex_files`: string or iterable of regex patterns used to include entries. When `files` is given as well, an entry must satisfy both.
 - `buffer_size`: override block size for reading each entry; defaults to auto.
 - `max_workers`: maximum concurrent extraction coroutines (minimum 1).
 - `backend`: decompressor choice (`zlib`, `python-isal`, `zlib-ng`).
@@ -127,8 +126,7 @@ async def download_and_extract_httpx(url, target_dir):
             await unzipper.unzip_stream(
                 response.aiter_bytes(chunk_size=128 * 1024),
                 path=target_dir,
-                files=["docs/readme.txt"],
-                regex_files=[r"images/.*\\.png$"],
+                regex_files=[r"images/.*\.png$"],
                 backend="python-isal",
                 max_workers=2,
                 spool_dir="./zip-cache",
@@ -253,10 +251,12 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 - Stop every worker when one entry fails: entries in progress are abandoned at their next block, so nothing is still being written after `unzip` has raised.
 - Bound the stream-format probe: one very compressible entry no longer inflates its whole first block in memory (537 MB down to under 2 MB for a 300 MB file of zeros).
 - Extracted files follow the process umask again, as in `zipfile` (typically `0644`; they were created `0600` since 0.6.1). Entries with names close to the 255-byte limit extract again.
-- When an archive repeats a name, the last entry wins for any `max_workers`, as in `zipfile`, and its path is returned once.
+- When an archive names one file several times (a repeated name, or another spelling such as `./a.txt`), only the last entry is extracted, as in `zipfile`, for any `max_workers`; its path is returned once.
+- An archive with an unsafe entry name is rejected before anything is extracted.
 - Reject a file entry whose name resolves to the extraction directory itself (for example `a/..`).
 - Corrupt deflate data raises `zlib.error` with every backend; `zlib-ng` and `python-isal` used to leak their own error class.
 - `files` accepts a single string; `regex_files` accepts a single pattern (string or compiled) or any iterable.
+- Docs: the filter examples used a regex that could never match, and combined it with `files`, which narrows the selection instead of adding to it.
 - Run `max_workers` worker tasks over a shared queue instead of one task per entry (less memory for archives with very many files).
 - Temporary files are now named `<random>.part` instead of `<entry name>.<random>.part`.
 - Removed the internal window-bits cache, `tox.ini` and `run_tests.sh`.

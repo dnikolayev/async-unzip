@@ -195,6 +195,21 @@ def test_unzip_rejects_parent_traversal(tmp_path, monkeypatch):
     assert not (tmp_path / "escape.txt").exists()
 
 
+def test_unsafe_entry_is_refused_before_anything_is_written(tmp_path, monkeypatch):
+    _configure_async_reader(monkeypatch)
+    archive_path = tmp_path / "evil.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("good.txt", b"fine")
+        archive.writestr(zipfile.ZipInfo("../escape.txt"), b"pwned")
+
+    target = tmp_path / "out"
+    with pytest.raises(BadZipFile):
+        asyncio.run(unzipper.unzip(str(archive_path), path=target, max_workers=1))
+
+    assert not target.exists()
+    assert not (tmp_path / "escape.txt").exists()
+
+
 def test_unzip_stream_in_memory_is_deprecated(tmp_path, monkeypatch):
     _configure_async_reader(monkeypatch)
     archive_path = tmp_path / "m.zip"
@@ -209,6 +224,25 @@ def test_unzip_stream_in_memory_is_deprecated(tmp_path, monkeypatch):
             unzipper.unzip_stream(chunks(), path=tmp_path / "out", in_memory=True)
         )
     assert (tmp_path / "out" / "a.txt").read_bytes() == b"hi"
+
+
+def test_unzip_stream_in_memory_extracts_a_repeated_name_once(tmp_path, monkeypatch):
+    _configure_async_reader(monkeypatch)
+    archive_path = tmp_path / "dup.zip"
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("x.txt", b"FIRST")
+            archive.writestr("x.txt", b"LAST")
+
+    async def chunks():
+        yield archive_path.read_bytes()
+
+    out = tmp_path / "out"
+    with pytest.warns(DeprecationWarning, match="in_memory=True"):
+        written = asyncio.run(unzipper.unzip_stream(chunks(), path=out, in_memory=True))
+
+    assert [path.name for path in written] == ["x.txt"]
+    assert (out / "x.txt").read_bytes() == b"LAST"
 
 
 def test_unzip_stream_in_memory_rejects_traversal(tmp_path, monkeypatch):

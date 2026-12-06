@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import importlib
 import io
 import logging
 import os
@@ -222,6 +223,13 @@ except ImportError:  # pragma: no cover
 else:  # pragma: no cover
     _ZLIBNG_ERROR = getattr(_zlibng_module, "error", None)
 
+# The native engine, built from rust/. The wheels for common platforms have
+# it; the pure-Python wheel and a source install without Rust do not.
+try:  # pragma: no cover - optional extension
+    _rs = importlib.import_module("async_unzip._rs")
+except ImportError:  # pragma: no cover
+    _rs = None  # type: ignore[assignment]  # pylint: disable=invalid-name
+
 _AVAILABLE_BACKENDS = {
     "zlib": {
         "factory": _zlib_decompressobj,
@@ -307,13 +315,25 @@ LAST_USED_BACKEND = DEFAULT_BACKEND
 
 
 # "async": async file I/O, inflate on the event loop. "threads": each entry is
-# extracted whole on a worker thread, with plain files.
-DEFAULT_ENGINE = "async"
-AVAILABLE_ENGINES = ("async", "threads")
+# extracted whole on a worker thread, with plain files. "rust": the same
+# threads, with the entry's data handled by the compiled extension.
+# None lets each call choose, see _resolve_engine.
+DEFAULT_ENGINE: Optional[str] = None
+AVAILABLE_ENGINES = ("async", "threads") + (("rust",) if _rs else ())
+# Env var naming the engine of calls that pass none, with no code change.
+ENGINE_ENV = "ASYNC_UNZIP_ENGINE"
 
 
 def _resolve_engine(name):
-    engine = (name or DEFAULT_ENGINE).lower()
+    # A call that names no engine uses the extension where it is built,
+    # whatever backend the call names.
+    automatic = "rust" if _rs is not None else "async"
+    engine = (name or DEFAULT_ENGINE or os.environ.get(ENGINE_ENV) or automatic).lower()
+    if engine == "rust" and _rs is None:
+        raise RuntimeError(
+            'engine="rust" is not available: this install of async-unzip '
+            "has no compiled extension"
+        )
     if engine not in AVAILABLE_ENGINES:
         raise ValueError(
             f"Unknown engine '{engine}'. Available: {', '.join(AVAILABLE_ENGINES)}"
@@ -511,13 +531,33 @@ def _extract_entry_in_thread(  # pylint: disable=too-many-arguments
     debug,
     stop,
 ):
-    """Blocking twin of :func:`_extract_entry`, for a worker thread."""
+    """Blocking twin of :func:`_extract_entry`, for a worker thread.
+
+    Without a *factory* the entry's data is handled by the rust extension.
+    """
     file_name = in_file.filename
     destination, tmp_path = _plan_entry(in_file, root, created_dirs, debug)
     if tmp_path is None:
         return destination
 
     read_block = _select_buffer_size(in_file.file_size, user_buffer)
+    if factory is None:
+        with _moved_into_place(tmp_path, destination, error_types):
+            if not _rs.extract_entry(
+                zip_path,
+                file_name,
+                in_file.header_offset,
+                in_file.compress_size,
+                in_file.file_size,
+                in_file.CRC,
+                in_file.compress_type,
+                tmp_path,
+                read_block,
+                stop,
+            ):
+                raise asyncio.CancelledError  # stopped by the flag
+        return destination
+
     if in_file.compress_type == ZIP_STORED:
         body = _stored_steps(
             in_file.compress_size, read_block, file_name, in_file.CRC, stop
@@ -543,7 +583,7 @@ def _extract_entry_in_thread(  # pylint: disable=too-many-arguments
     return destination
 
 
-async def _extract_in_threads(extract, unique, results, worker_count):
+async def _extract_in_threads(extract, unique, results, worker_count, stop):
     """Run ``extract(entry, created_dirs, stop)`` for every entry on threads.
 
     The pool belongs to this call: exactly *worker_count* threads do the work,
@@ -551,7 +591,6 @@ async def _extract_in_threads(extract, unique, results, worker_count):
     """
     entries = iter(enumerate(unique))
     take = threading.Lock()
-    stop = threading.Event()
     created_dirs: Set[str] = set()
 
     def _worker():
@@ -621,14 +660,20 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     - ``max_entry_size``: maximum uncompressed size of any single entry.
     - ``max_total_uncompressed_size``: maximum total uncompressed size.
 
-    ``engine`` selects where the per-entry work runs (keyword-only):
+    ``engine`` selects where the per-entry work runs (keyword-only). Left
+    out, it is the ``ASYNC_UNZIP_ENGINE`` environment variable if that is
+    set; otherwise ``"rust"`` where the compiled extension is installed,
+    whatever ``backend`` says, and ``"async"`` where it is not:
 
-    - ``"async"`` (default): async file I/O through ``aiofiles``/``aiofile``;
+    - ``"async"``: async file I/O through ``aiofiles``/``aiofile``;
       decompression runs on the event loop, one block at a time.
     - ``"threads"``: every entry is read, decompressed and written on one of
       ``max_workers`` worker threads, so several entries decompress at once
       and the event loop only waits. Needs neither ``aiofiles`` nor
       ``aiofile``.
+    - ``"rust"``: as ``"threads"``, with each entry read, decompressed,
+      checked and written by the compiled extension that the wheels for
+      common platforms include. ``backend`` is checked but not used.
 
     .. deprecated::
         ``__debug`` is a deprecated alias for ``debug`` and will be removed in
@@ -673,7 +718,9 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
     results = [root] * len(unique)  # one slot per entry, in archive order
     worker_count = min(max(1, int(max_workers) if max_workers else 1), len(unique))
 
-    if engine_name == "threads":
+    if engine_name != "async":
+        if engine_name == "rust":
+            decompress_factory, error_types = None, ()
 
         def _extract(entry, created_dirs, stop):
             return _extract_entry_in_thread(
@@ -688,7 +735,8 @@ async def unzip(  # pylint: disable=too-many-locals,too-many-arguments
                 stop,
             )
 
-        await _extract_in_threads(_extract, unique, results, worker_count)
+        stop = _rs.StopFlag() if engine_name == "rust" else threading.Event()
+        await _extract_in_threads(_extract, unique, results, worker_count, stop)
         return results
 
     entries = iter(enumerate(unique))
@@ -767,7 +815,7 @@ async def unzip_stream(
         ``in_memory=True`` is deprecated and will be removed in 1.0.0. It
         buffers the whole archive in RAM, decompresses each entry
         synchronously via the stdlib ``zipfile`` reader (blocking the event
-        loop), and ignores ``backend`` and ``max_workers``. Use the default
+        loop), and ignores ``backend``, ``max_workers`` and ``engine``. Use the default
         spooled path instead; point ``spool_dir`` at any writable location to
         control where the temporary archive is stored.
 
@@ -882,7 +930,7 @@ async def unzip_stream(
         warnings.warn(
             "unzip_stream(in_memory=True) is deprecated and will be removed "
             "in 1.0.0: it buffers the whole archive in RAM, decompresses "
-            "synchronously, and ignores the backend/max_workers options. Use "
+            "synchronously, and ignores the backend/max_workers/engine options. Use "
             "the default spooled path (optionally with spool_dir) instead.",
             DeprecationWarning,
             stacklevel=2,

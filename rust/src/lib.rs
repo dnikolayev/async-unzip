@@ -69,27 +69,45 @@ fn read_up_to(src: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// A zeroed buffer of `block` bytes, but no larger than the entry needs: an
-/// allocation the system refuses would abort the whole process.
-fn buffer(block: usize, entry_bytes: u64) -> Vec<u8> {
-    vec![0u8; (block as u64).min(entry_bytes).clamp(1, MAX_BLOCK) as usize]
+/// Cap each buffer by the entry length and the supported allocation limit.
+fn buffer_size(block: usize, entry_bytes: u64) -> usize {
+    (block as u64).min(entry_bytes).clamp(1, MAX_BLOCK) as usize
 }
 
-/// The stream wrapper an entry uses: raw deflate, gzip or zlib, tried in the
-/// order Python tries them. The first one that accepts the block wins.
-fn decoder_for(first: &[u8]) -> Result<fn() -> Decompress, Fail> {
+/// Decode once with the selected wrapper. On the first block, retain the
+/// first decoder that accepts the input, along with the bytes it produced.
+fn inflate(
+    inflater: &mut Option<Decompress>,
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<(Status, usize, usize), Fail> {
+    if let Some(decoder) = inflater {
+        let (before_in, before_out) = (decoder.total_in(), decoder.total_out());
+        let status = decoder
+            .decompress(input, output, FlushDecompress::None)
+            .map_err(|err| Fail::Inflate(err.to_string()))?;
+        return Ok((
+            status,
+            (decoder.total_in() - before_in) as usize,
+            (decoder.total_out() - before_out) as usize,
+        ));
+    }
+
     const KINDS: [fn() -> Decompress; 3] = [
         || Decompress::new(false),
         || Decompress::new_gzip(15),
         || Decompress::new(true),
     ];
-    let mut scratch = vec![0u8; PROBE_OUTPUT];
     for kind in KINDS {
-        if kind()
-            .decompress(first, &mut scratch, FlushDecompress::None)
-            .is_ok()
-        {
-            return Ok(kind);
+        let mut decoder = kind();
+        if let Ok(status) = decoder.decompress(input, output, FlushDecompress::None) {
+            let step = (
+                status,
+                decoder.total_in() as usize,
+                decoder.total_out() as usize,
+            );
+            *inflater = Some(decoder);
+            return Ok(step);
         }
     }
     Err(Fail::Inflate(
@@ -117,7 +135,7 @@ fn copy_entry(
     let mut remaining = entry.compress_size;
     let mut hasher = crc32fast::Hasher::new();
     let mut produced: u64 = 0;
-    let mut input = buffer(block, entry.compress_size);
+    let mut input = vec![0u8; buffer_size(block, entry.compress_size)];
 
     if entry.method == 0 {
         while remaining > 0 {
@@ -142,7 +160,8 @@ fn copy_entry(
             )));
         }
     } else {
-        let mut output = buffer(block, entry.file_size);
+        let output_size = buffer_size(block, entry.file_size);
+        let mut output = vec![0u8; output_size.max(PROBE_OUTPUT)];
         let mut inflater: Option<Decompress> = None;
         let mut done = false;
         while !done && remaining > 0 {
@@ -157,21 +176,18 @@ fn copy_entry(
                 )));
             }
             remaining -= got as u64;
-            let inflater = match inflater.as_mut() {
-                Some(inflater) => inflater,
-                None => inflater.insert(decoder_for(&input[..got])?()),
-            };
             let mut used = 0;
             loop {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
-                let (in_before, out_before) = (inflater.total_in(), inflater.total_out());
-                let status = inflater
-                    .decompress(&input[used..got], &mut output, FlushDecompress::None)
-                    .map_err(|err| Fail::Inflate(err.to_string()))?;
-                let consumed = (inflater.total_in() - in_before) as usize;
-                let made = (inflater.total_out() - out_before) as usize;
+                let size = if inflater.is_none() {
+                    PROBE_OUTPUT
+                } else {
+                    output_size
+                };
+                let (status, consumed, made) =
+                    inflate(&mut inflater, &input[used..got], &mut output[..size])?;
                 used += consumed;
                 if made > 0 {
                     produced += made as u64;
@@ -180,8 +196,13 @@ fn copy_entry(
                             "Decompressed size exceeds declared size for {name}"
                         )));
                     }
-                    hasher.update(&output[..made]);
-                    out.write_all(&output[..made])?;
+                    for chunk in output[..made].chunks(output_size) {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(false);
+                        }
+                        hasher.update(chunk);
+                        out.write_all(chunk)?;
+                    }
                 }
                 // The stream ended: trailing input is surplus from a lying
                 // compress_size and is not fed back in.
@@ -190,7 +211,7 @@ fn copy_entry(
                     break;
                 }
                 // More output can be pending only if the buffer came back full.
-                if used >= got && made < output.len() {
+                if used >= got && made < size {
                     break;
                 }
                 if consumed == 0 && made == 0 {

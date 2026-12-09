@@ -72,12 +72,16 @@ def _header_steps(file_name, debug=None):
             logger.debug("Done EXTRA seek: %s %s", extra_length, extra_bytes)
 
 
+def _check_cancelled(stop):
+    if stop and stop.is_set():
+        raise asyncio.CancelledError
+
+
 def _stored_steps(remaining, read_block, file_name, expected_crc=None, stop=None):
     """Stream an uncompressed entry out to disk, verifying its CRC-32."""
     running_crc = 0
     while remaining > 0:
-        if stop and stop.is_set():
-            raise asyncio.CancelledError
+        _check_cancelled(stop)
         buf = yield read_block if remaining > read_block else remaining
         if not buf:
             raise BadZipFile(f"Incomplete stored entry for {file_name}")
@@ -88,21 +92,27 @@ def _stored_steps(remaining, read_block, file_name, expected_crc=None, stop=None
         raise BadZipFile(f"Bad CRC-32 for file {file_name!r}")
 
 
-def _probe_window_bits(buf, error_types, factory, debug=None):
-    """Auto-detect window bits for compressed payloads."""
+def _start_decoder(buf, error_types, factory, debug):
+    """Keep the first successful decoder and its bounded output."""
     for window_bits in (-MAX_WBITS, MAX_WBITS | 16, MAX_WBITS):
         try:
             # Bound the output: a wrong guess fails on the stream header, and
             # an unbounded probe would inflate the whole first block at once.
-            factory(window_bits).decompress(buf, DEFAULT_READ_BUFFER_SIZE)
+            decoder = factory(window_bits)
+            chunk = decoder.decompress(buf, DEFAULT_READ_BUFFER_SIZE)
             if debug:
                 logger.debug("Try WindowBits: %s", window_bits)
-            return window_bits
+            return window_bits, decoder, chunk
         except error_types:
             if debug:
                 logger.debug("Failed WindowBits: %s", window_bits)
             continue
     raise ZLIB_error("Unable to detect compression window size")
+
+
+def _probe_window_bits(buf, error_types, factory, debug=None):
+    """Auto-detect window bits for compressed payloads."""
+    return _start_decoder(buf, error_types, factory, debug)[0]
 
 
 # pylint: disable=too-many-arguments
@@ -147,51 +157,48 @@ def _deflate_steps(
         raise BadZipFile(f"Incomplete compressed entry for {file_name}")
     remaining -= len(buf)
 
-    window_bits = _probe_window_bits(buf, error_types, factory, debug=debug)
-    decomp = factory(window_bits)
+    _check_cancelled(stop)
+    _, decomp, first = _start_decoder(buf, error_types, factory, debug)
     if debug:
         logger.debug("Incoming Length: %s", len(buf))
 
     produced = 0
     running_crc = 0
 
-    def _drain(data):
+    def _checked(chunk):
         nonlocal produced, running_crc
-        # Stop once the deflate stream ends; any trailing input is surplus
-        # from a lying compress_size and must not be fed back in (that spins
-        # forever on unconsumed_tail).
-        while data and not decomp.eof:
-            if stop and stop.is_set():
-                raise asyncio.CancelledError
-            chunk = decomp.decompress(data, read_block)
-            if chunk:
-                produced += len(chunk)
-                if expected_size is not None and produced > expected_size:
-                    raise BadZipFile(
-                        "Decompressed size exceeds declared size for " f"{file_name}"
-                    )
-                running_crc = _crc32(chunk, running_crc)
-                yield chunk
-            data = decomp.unconsumed_tail
+        produced += len(chunk)
+        if expected_size is not None and produced > expected_size:
+            raise BadZipFile(f"Decompressed size exceeds declared size for {file_name}")
+        running_crc = _crc32(chunk, running_crc)
+        return chunk
 
-    while buf:
-        yield from _drain(buf)
+    # The probe always uses the same bound to choose the wrapper. Keep a
+    # caller's smaller write size even when that first decode produced more.
+    for offset in range(0, len(first), read_block):
+        _check_cancelled(stop)
+        yield _checked(first[offset : offset + read_block])
+    buf = decomp.unconsumed_tail
+    while True:
+        while buf and not decomp.eof:
+            _check_cancelled(stop)
+            chunk = decomp.decompress(buf, read_block)
+            if chunk:
+                yield _checked(chunk)
+            buf = decomp.unconsumed_tail
         if decomp.eof or remaining <= 0:
             break
+        _check_cancelled(stop)
         buf = yield min(read_block, remaining)
-        remaining -= len(buf)
-        if not buf and remaining > 0:
+        if not buf:
             raise BadZipFile(f"Incomplete compressed entry for {file_name}")
+        remaining -= len(buf)
         if debug:
             logger.debug("Length: %s", len(buf))
 
     tail = decomp.flush()
     if tail:
-        produced += len(tail)
-        if expected_size is not None and produced > expected_size:
-            raise BadZipFile(f"Decompressed size exceeds declared size for {file_name}")
-        running_crc = _crc32(tail, running_crc)
-        yield tail
+        yield _checked(tail)
 
     # Size and CRC are the authoritative integrity gates.
     if expected_size is not None and produced != expected_size:

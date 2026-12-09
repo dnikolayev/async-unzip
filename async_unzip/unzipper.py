@@ -78,12 +78,14 @@ def _maybe_enable_uvloop():
 _maybe_enable_uvloop()
 
 
-def _select_buffer_size(entry_size: int, user_buffer) -> int:
+def _select_buffer_size(entry_size: int, user_buffer, native_deflate=False) -> int:
     if user_buffer:
         size = int(user_buffer)
         return size if size > 0 else DEFAULT_READ_BUFFER_SIZE
     if entry_size < 1_000_000:
         return 32 * 1024
+    if native_deflate:
+        return 1024 * 1024
     if entry_size > 100_000_000:
         return 256 * 1024
     return DEFAULT_READ_BUFFER_SIZE
@@ -540,7 +542,11 @@ def _extract_entry_in_thread(  # pylint: disable=too-many-arguments
     if tmp_path is None:
         return destination
 
-    read_block = _select_buffer_size(in_file.file_size, user_buffer)
+    read_block = _select_buffer_size(
+        in_file.file_size,
+        user_buffer,
+        factory is None and in_file.compress_type == ZIP_DEFLATED,
+    )
     if factory is None:
         with _moved_into_place(tmp_path, destination, error_types):
             if not _rs.extract_entry(

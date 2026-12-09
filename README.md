@@ -230,20 +230,21 @@ pip install zlib-ng        # to enable backend="zlib-ng"
 
 ### Benchmark script
 
-Use the helper under `scripts/bench_async_metrics.py` to reproduce the CPU/memory data in the tables below:
+Install the development requirements and run the benchmark on a trusted local archive:
 
 ```bash
 python scripts/bench_async_metrics.py \
   --archives tests/test_files/fixture_gamma.zip \
-             large:~/Downloads/some_large.zip \
   --workers 1 2 4 \
-  --backend zlib-ng \
+  --engine rust threads \
   --samples 3
 ```
 
+The first JSON row for each archive measures `zipfile.extractall` on a worker thread. Subsequent rows identify the extraction engine and its DEFLATE codec. Each row reports elapsed extraction time, CPU, RSS and maximum event-loop delay. The script compares the extracted paths and file contents after timing. Use `--engine threads` on installations without a native wheel.
+
 ## Benchmarks
 
-Numbers below were captured on an Apple Silicon macOS Sonoma machine (ARM64). Each measurement extracts into a fresh temporary directory and averages three runs.
+The historical measurements below predate 0.9.1 and were captured on an Apple Silicon macOS Sonoma machine (ARM64). Each measurement extracts into a fresh temporary directory and averages three runs.
 
 ### Synthetic archive (`tests/test_files/fixture_gamma.zip`, 23.7 MB)
 
@@ -296,6 +297,12 @@ asyncio.run(unzip('tests/test_files/fixture_beta.zip', path='some_dir'))
 ```
 
 ## Changelog
+
+### 0.9.1
+
+- The Rust engine uses 1 MiB blocks for DEFLATE members of at least 1,000,000 uncompressed bytes. Smaller entries retain their existing defaults. An explicit `buffer_size` takes precedence.
+- DEFLATE wrapper detection reuses the successful decoder and its first output block.
+- The benchmark reports the effective engine, codec and event-loop delay, and checks extraction results against the standard library.
 
 ### 0.9.0
 - Add `engine="threads"` to `unzip` and `unzip_stream`: each entry is read, decompressed and written on a worker thread instead of block by block on the event loop. About 3x faster on the archives measured (see [Engines](#engines)), and it needs neither `aiofiles` nor `aiofile`.

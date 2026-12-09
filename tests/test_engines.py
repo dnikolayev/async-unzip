@@ -67,6 +67,15 @@ def test_the_environment_chooses_the_engine_of_an_unchanged_call(monkeypatch):
     assert unzipper._resolve_engine(None) == "rust"
 
 
+def test_only_medium_and_large_native_deflate_entries_get_larger_default_buffers():
+    select = unzipper._select_buffer_size
+    assert select(999_999, None, native_deflate=True) == 32 * 1024
+    assert select(1_000_000, None, native_deflate=True) == 1024 * 1024
+    assert select(101_000_000, None, native_deflate=True) == 1024 * 1024
+    assert select(1_000_000, 4096, native_deflate=True) == 4096
+    assert select(1_000_000, None) == 64 * 1024
+
+
 def test_rust_engine_without_the_extension_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr(unzipper, "_rs", None)
     archive = _archive(tmp_path / "a.zip", [("a.txt", b"x")])

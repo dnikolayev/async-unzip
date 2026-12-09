@@ -350,10 +350,16 @@ def test_unzip_rejects_encrypted_entry(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_bounded_decompression_large_entry(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize(
+    ("backend", "window_bits"),
+    [(name, -15) for name in BACKENDS] + [("zlib", 31), ("zlib", 15)],
+)
+def test_bounded_decompression_large_entry(tmp_path, monkeypatch, backend, window_bits):
     _configure_async_reader(monkeypatch)
     payload = (b"abcdefghij" * 1024) * 256  # ~2.5 MB, compressible
+    monkeypatch.setattr(
+        zipfile, "_get_compressor", lambda *_: zlib.compressobj(wbits=window_bits)
+    )
     archive_path = tmp_path / "big.zip"
     with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("big.bin", payload)
@@ -393,26 +399,42 @@ def test_write_compressed_entry_enforces_declared_size():
         )
 
 
-def test_write_compressed_entry_roundtrip_within_declared_size():
+@pytest.mark.parametrize("window_bits", [-15, 31, 15])
+def test_first_decode_is_reused_and_respects_the_write_size(window_bits):
     payload = b"A" * 5000
-    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+    compressor = zlib.compressobj(9, zlib.DEFLATED, window_bits)
     compressed = compressor.compress(payload) + compressor.flush()
 
+    decoders = []
+    writes = []
+
+    def factory(bits):
+        decoders.append(bits)
+        return zlib.decompressobj(bits)
+
+    class Recorder:
+        """Record each offered output block before the next decode."""
+
+        async def write(self, data):
+            writes.append(data)
+
     stream = _AsyncChunkStream([compressed])
-    out = _AsyncRecorder()
     asyncio.run(
         unzipper._write_compressed_entry(
             stream,
-            out,
+            Recorder(),
             remaining=len(compressed),
             read_block=64,
             file_name="ok",
             error_types=(zlib.error,),
-            factory=zlib.decompressobj,
+            factory=factory,
+            expected_crc=zlib.crc32(payload),
             expected_size=len(payload),
         )
     )
-    assert bytes(out.data) == payload
+    assert decoders.count(window_bits) == 1
+    assert max(map(len, writes)) <= 64
+    assert b"".join(writes) == payload
 
 
 def test_probe_window_bits_bounds_its_output():
